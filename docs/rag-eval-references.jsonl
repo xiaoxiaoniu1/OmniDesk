@@ -1,0 +1,5 @@
+{"id":"faq-editors","reference":"单个多维表格最多支持 200 人同时在线编辑。"}
+{"id":"faq-columns","reference":"多维表格每个数据表最多可以创建 300 列字段。"}
+{"id":"faq-attachment","reference":"飞书多维表格单个附件的大小上限是 2 GB。"}
+{"id":"faq-import","reference":"本地表格导入多维表格时，单个文件大小不能超过 20 MB。"}
+{"id":"project-pdf","reference":"飞书项目 AI PDF 文字提取单次最多提取 60000 个字符，超出部分会被截断。"}

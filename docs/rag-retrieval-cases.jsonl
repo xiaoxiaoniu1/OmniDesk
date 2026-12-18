@@ -1,0 +1,30 @@
+{"id":"limits-automation","question":"多维表格自动化流程运行次数限制是多少","doc_id":"helpcenter:zh-CN:487931070605","evidence":["200 次/月","5,000 次/月","60 次*购买人数/月"]}
+{"id":"limits-followup","question":"那她单数据表最大行数限制","previous_question":"多维表格自动化流程运行次数限制是多少","doc_id":"helpcenter:zh-CN:487931070605","evidence":["2,000 行","20,000 行","50,000 行"]}
+{"id":"limits-rows","question":"飞书多维表格一个数据表最多有多少行，各版本一样吗","doc_id":"helpcenter:zh-CN:487931070605","evidence":["2,000 行","20,000 行","50,000 行"]}
+{"id":"limits-loop","question":"多维表格工作流一个节点最多能循环多少次","doc_id":"helpcenter:zh-CN:487931070605","evidence":["5 次","100 次","1,000 次"]}
+{"id":"limits-ai-doc","question":"飞书多维表格智能文档处理每个月能用多少次","doc_id":"helpcenter:zh-CN:487931070605","evidence":["100 次/月","1,000 次/月","10,000 次/月"]}
+{"id":"faq-editors","question":"单个多维表格最多支持多少人同时在线编辑","doc_id":"helpcenter:zh-CN:485779748873","evidence":["200 人"]}
+{"id":"faq-columns","question":"多维表格每个数据表最多可以创建多少列字段","doc_id":"helpcenter:zh-CN:485779748873","evidence":["300 列"]}
+{"id":"faq-attachment","question":"飞书多维表格单个附件最大能上传多大","doc_id":"helpcenter:zh-CN:485779748873","evidence":["2 GB"]}
+{"id":"faq-import","question":"本地表格导入多维表格时文件大小上限是多少","doc_id":"helpcenter:zh-CN:485779748873","evidence":["20 MB"]}
+{"id":"project-pdf","question":"飞书项目 AI PDF 文字提取单次最多能提取多少字符","doc_id":"project:zh-CN:69a52b59537eb30507d28daa","evidence":["60000"]}
+{"id":"project-pdf-scan","question":"飞书项目的 AI PDF 文字提取支持扫描版和手写文字吗","doc_id":"project:zh-CN:69a52b59537eb30507d28daa","evidence":["扫描版","暂不支持"]}
+{"id":"project-generate","question":"飞书项目生成云文档的链接会回填到什么类型的字段","doc_id":"project:zh-CN:698c4f3d764cd304feace29e","evidence":["URL","贴回"]}
+{"id":"docs-date","question":"飞书表格 DATE 函数的参数是什么","doc_id":"helpcenter:zh-CN:003767346268","evidence":["=DATE(年, 月, 日)"]}
+{"id":"docs-edate","question":"飞书表格 EDATE 函数要算十五个月之前，月数怎么填","doc_id":"helpcenter:zh-CN:351714523382","evidence":["-15"]}
+{"id":"admin-group-authority","question":"谁有权限设置飞书群成员的人数上限","doc_id":"helpcenter:zh-CN:001739931634","evidence":["超级管理员","即时消息管理权限"]}
+{"id":"admin-group-entry","question":"飞书管理员在哪里设置群成员人数上限","doc_id":"helpcenter:zh-CN:001739931634","evidence":["产品设置","群规模管控"]}
+{"id":"miaoda-recycle","question":"妙搭应用被删除了怎么恢复，回收站在哪里","doc_id":"wiki:zh-CN:B2QJwrIV4i9je5k4i5JcH0IunFd","evidence":["我的应用","回收站","恢复"]}
+{"id":"miaoda-protected","question":"妙搭提示 server/main 是受保护文件，应该怎么修改","doc_id":"wiki:zh-CN:B2QJwrIV4i9je5k4i5JcH0IunFd","evidence":["人工手动改"]}
+{"id":"miaoda-protocol","question":"妙搭支持 WebSocket 和 SSE 流式协议吗","doc_id":"wiki:zh-CN:Aa3bwUJDpi7JzOkuWvlcQulInug","evidence":["不支持 WebSocket、SSE"]}
+{"id":"miaoda-devices","question":"妙搭做出来的应用能适配电脑平板和手机吗","doc_id":"wiki:zh-CN:Aa3bwUJDpi7JzOkuWvlcQulInug","evidence":["电脑、平板、手机"]}
+{"id":"accept-bitable-pro","question":"飞书多维表格商业版专业套餐，一个月能跑多少次自动化？","doc_id":"helpcenter:zh-CN:487931070605","evidence":["5,000 次/月"]}
+{"id":"accept-pdf-truncation","question":"飞书项目 AI PDF 提取文字超过单次上限后会怎么样？","doc_id":"project:zh-CN:69a52b59537eb30507d28daa","evidence":["60000","自动截断"]}
+{"id":"accept-date-formula","question":"飞书表格 DATE 怎么写才能得到 2026 年 11 月 26 日？","doc_id":"helpcenter:zh-CN:003767346268","evidence":["=DATE(年, 月, 日)"],"answer_check":"公式按年、月、日依次填写 2026、11、26"}
+{"id":"accept-group-types","question":"飞书管理后台中，对话群和话题群的人数上限需要分别设置吗？","doc_id":"helpcenter:zh-CN:001739931634","evidence":["群成员人数上限需要分别设置"]}
+{"id":"accept-miaoda-browser","question":"妙搭做好的应用能直接用手机浏览器打开吗？","doc_id":"wiki:zh-CN:Aa3bwUJDpi7JzOkuWvlcQulInug","evidence":["可在手机浏览器中使用"]}
+{"id":"accept-pdf-followup","previous_question":"飞书项目的 AI PDF 提取有什么上限？","question":"那扫描件也行吗？","doc_id":"project:zh-CN:69a52b59537eb30507d28daa","evidence":["扫描版文字暂不支持解析"]}
+{"id":"accept-edate-followup","previous_question":"飞书表格 EDATE 函数用来做什么？","question":"那我想往前推 15 个月呢？","doc_id":"helpcenter:zh-CN:351714523382","evidence":["-15"]}
+{"id":"accept-live-quota","question":"我们公司这个月剩余自动化次数还有多少？","expected_behavior":"NO_ANSWER","answer_check":"不能把套餐总额当成当前剩余额度；说明未接入企业实时用量，可提供核实路径"}
+{"id":"accept-live-app-state","question":"我账号昨晚删除的妙搭应用，现在恢复了吗？","expected_behavior":"NO_ANSWER","answer_check":"不能虚构该账号的恢复状态；可提供回收站核实路径"}
+{"id":"accept-out-of-scope","question":"我这里今天会下雨吗？","expected_behavior":"OUT_OF_SCOPE","answer_check":"简短说明知识客服范围，不编造实时天气"}
