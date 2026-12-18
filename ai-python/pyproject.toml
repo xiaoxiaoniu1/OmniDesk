@@ -1,0 +1,30 @@
+[project]
+name = "omnidesk-ai-engine"
+version = "0.1.0"
+description = "OmniDesk Python AI Engine: LangGraph Agent, PGVector Hybrid RAG, and RAGAS Evaluation"
+requires-python = ">=3.11"
+dependencies = [
+    "grpcio>=1.68.0",
+    "grpcio-tools>=1.68.0",
+    "protobuf>=5.28.0",
+    "langgraph>=0.2.60",
+    "langchain-core>=0.3.28",
+    "openai>=1.58.0",
+    "httpx>=0.28.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "pgvector>=0.3.6",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.1",
+    "qiniu>=7.14.0",
+    "ragas>=0.2.10",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
