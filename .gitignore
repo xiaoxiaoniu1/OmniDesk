@@ -1,0 +1,67 @@
+# Go build & test artifacts
+backend-go/bin/
+backend-go/.tools/
+*.test
+*.out
+coverage.txt
+
+# Python virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Frontend dependencies and build output
+node_modules/
+dist/
+coverage/
+.umi/
+.umi-production/
+.umi-test/
+.umi-undefined/
+.turbopack/
+.wrangler/
+*.tsbuildinfo
+
+# Logs & local runtime data
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+data/
+
+# Local model weights & research datasets
+faq/research/
+faq/clean/raw_qa.jsonl
+tools/rag-models/models/
+/RAG/
+/output/
+
+# Local environment & private credentials (keep *.example templates only)
+.env
+.env.*
+!.env.example
+*.local
+qiniu-local.yml
+rag-local.yml
+
+# IDE & Editor
+.idea/
+*.iml
+*.ipr
+*.iws
+.project
+.classpath
+.settings/
+.vscode/
+.history/
+.impeccable/
+.openidea/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package omnidesk.tool.v1;
+
+option go_package = "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/tool/v1;toolv1";
+
+// BusinessToolService 供 Python Agent 在 ReAct 工具执行阶段回调 Go 核心业务状态机。
+// 所有数据库写操作（工单创建/更新/取消、会话转人工、agent_operation WAL 记账）均在 Go 侧幂等执行。
+service BusinessToolService {
+  rpc CreateWorkOrder(CreateWorkOrderToolRequest) returns (WorkOrderToolResponse);
+  rpc CancelWorkOrder(CancelWorkOrderToolRequest) returns (WorkOrderToolResponse);
+  rpc QueryWorkOrders(QueryWorkOrdersToolRequest) returns (QueryWorkOrdersToolResponse);
+  rpc RequestHumanHandoff(HumanHandoffToolRequest) returns (HumanHandoffToolResponse);
+}
+
+message ToolOperationContext {
+  string operation_id = 1;       // taskId:stepNo:toolCallId 幂等 WAL 主键
+  string agent_task_id = 2;
+  string conversation_id = 3;
+  string session_id = 4;
+  string customer_id = 5;
+  string generation_id = 6;
+  string source_message_id = 7;
+  int32 step_no = 8;
+  string tool_name = 9;
+}
+
+message CreateWorkOrderToolRequest {
+  ToolOperationContext ctx = 1;
+  string scene_code = 2;         // 发票 7 场景或 BUG_GENERAL
+  string title_summary = 3;
+  string module_name = 4;
+  string payload_json = 5;       // 场景结构化字段 JSON
+  repeated string attachment_ids = 6;
+  bool confirmed = 7;
+}
+
+message CancelWorkOrderToolRequest {
+  ToolOperationContext ctx = 1;
+  int64 work_order_id = 2;
+  string ticket_no = 3;
+  string reason = 4;
+}
+
+message WorkOrderSummaryItem {
+  int64 work_order_id = 1;
+  string ticket_no = 2;
+  string domain = 3;
+  string scene_code = 4;
+  string scene_name = 5;
+  string title_summary = 6;
+  string status = 7;
+  string progress = 8;
+  string result = 9;
+  string created_at = 10;
+  string updated_at = 11;
+}
+
+message WorkOrderToolResponse {
+  bool ok = 1;
+  string status = 2;             // CREATED, UPDATED, CANCELLED, VALIDATION_ERROR, DUPLICATE, FORBIDDEN, NOT_FOUND
+  string error_code = 3;
+  string observation = 4;        // 返回给大模型的结构化文本/JSON Observation
+  WorkOrderSummaryItem work_order = 5;
+}
+
+message QueryWorkOrdersToolRequest {
+  string customer_id = 1;
+  string domain = 2;
+  string scene_code = 3;
+  string status = 4;
+  int64 work_order_id = 5;
+  string ticket_no = 6;
+  int32 limit = 7;
+}
+
+message QueryWorkOrdersToolResponse {
+  bool ok = 1;
+  string observation = 2;
+  repeated WorkOrderSummaryItem items = 3;
+}
+
+message HumanHandoffToolRequest {
+  ToolOperationContext ctx = 1;
+  string reason = 2;
+}
+
+message HumanHandoffToolResponse {
+  bool ok = 1;
+  string mode = 2;               // QUEUEING or HUMAN_AGENT
+  string observation = 3;
+}

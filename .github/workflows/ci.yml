@@ -1,0 +1,39 @@
+name: OmniDesk CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  backend-go:
+    name: Go Backend (Build & Race Tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend-go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: backend-go/go.sum
+      - name: Build Server Binary
+        run: go build -v ./cmd/server
+      - name: Run Unit & Integration Tests with Race Detector
+        run: go test -race ./...
+
+  ai-python:
+    name: Python AI Engine (Pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Dependencies
+        run: uv sync
+      - name: Run Pytest Suite
+        run: uv run pytest -v

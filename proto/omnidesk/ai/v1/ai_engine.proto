@@ -1,0 +1,283 @@
+syntax = "proto3";
+
+package omnidesk.ai.v1;
+
+option go_package = "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/ai/v1;aiv1";
+
+// AiEngineService 定义 Go 核心网关调用 Python AI 引擎的跨语言契约。
+// 对应架构路线 A；Go 业务层通过 internal/port.AiEnginePort 调用本协议适配器。
+service AiEngineService {
+  // 健康检查与当前模型/索引状态探测
+  rpc Health(HealthRequest) returns (HealthResponse);
+
+  // Server-Streaming：流式推送深度思考 (reasoning) 与回答正文 (text)，结束时返回结构化结果或降级转人工卡片
+  rpc StreamAgentReply(AgentReplyRequest) returns (stream AgentReplyEvent);
+
+  // 知识库文档列表、读取、保存与增量/全量重建索引
+  rpc ListKnowledgeDocuments(ListKnowledgeDocumentsRequest) returns (ListKnowledgeDocumentsResponse);
+  rpc GetKnowledgeDocument(GetKnowledgeDocumentRequest) returns (KnowledgeDocumentDetail);
+  rpc SaveKnowledgeDocument(SaveKnowledgeDocumentRequest) returns (KnowledgeDocumentDetail);
+  rpc TriggerKnowledgeRefresh(TriggerKnowledgeRefreshRequest) returns (KnowledgeRefreshStatus);
+  rpc GetKnowledgeRefreshStatus(GetKnowledgeRefreshStatusRequest) returns (KnowledgeRefreshStatus);
+
+  // 混合检索接口（供问答与离线评测复用）
+  rpc SearchKnowledge(SearchKnowledgeRequest) returns (SearchKnowledgeResponse);
+
+  // 批量 RAGAS 评测算分（整合原 rag-eval 5 项指标与白盒审计）
+  rpc ScoreRagBatch(ScoreRagBatchRequest) returns (ScoreRagBatchResponse);
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool ok = 1;
+  string status = 2;
+  string chat_model = 3;
+  string judge_model = 4;
+  string embedding_model = 5;
+  string index_signature = 6;
+  string judge_fingerprint = 7;
+  map<string, string> details = 8;
+}
+
+message HistoryMessage {
+  string message_id = 1;
+  int64 seq = 2;
+  string sender_type = 3; // CUSTOMER, STAFF, AI, SYSTEM
+  string message_type = 4; // TEXT, IMAGE, VIDEO, MEDIA, SYSTEM
+  string content = 5;
+  repeated AttachmentMeta attachments = 6;
+  int64 created_at_ms = 7;
+}
+
+message AttachmentMeta {
+  string attachment_id = 1;
+  string name = 2;
+  string mime = 3;
+  int64 size = 4;
+  string signed_url = 5;
+}
+
+message FaqBridgeCandidate {
+  string faq_id = 1;
+  string product = 2;
+  string question = 3;
+  string answer_short = 4;
+  string answer_detail = 5;
+  string source_url = 6;
+  string source_article = 7;
+  double score = 8;
+}
+
+message AgentReplyRequest {
+  string conversation_id = 1;
+  string session_id = 2;
+  string customer_id = 3;
+  string user_message_id = 4;
+  string generation_id = 5;
+  string agent_task_id = 6;
+  string user_question = 7;
+  repeated HistoryMessage history = 8;
+  repeated AttachmentMeta current_attachments = 9;
+  repeated FaqBridgeCandidate faq_candidates = 10;
+  map<string, string> system_prompts = 11; // prompt_key -> active content
+  map<string, string> prompt_revisions = 12; // prompt_key -> version id
+  string channel_mode = 13; // DUAL_CHANNEL or RAG_ONLY (评测模式可选)
+}
+
+message StreamDelta {
+  int32 chunk_seq = 1;
+  string cumulative_reasoning = 2;
+  string cumulative_text = 3;
+}
+
+message SourceCitation {
+  string doc_id = 1;
+  string title = 2;
+  string url = 3;
+  string product = 4;
+  string snippet = 5;
+  double score = 6;
+}
+
+message FaqCardItem {
+  string faq_id = 1;
+  string question = 2;
+  string product = 3;
+}
+
+message WorkOrderCardItem {
+  int64 work_order_id = 1;
+  string ticket_no = 2;
+  string domain = 3;
+  string scene_code = 4;
+  string scene_name = 5;
+  string title_summary = 6;
+  string status = 7;
+  string progress = 8;
+  string updated_at = 9;
+}
+
+message CardPayload {
+  string type = 1; // HANDOFF, FAQ_SUGGEST, WORK_ORDER
+  string title = 2;
+  string description = 3;
+  string action_text = 4;
+  repeated FaqCardItem items = 5;
+  repeated WorkOrderCardItem work_orders = 6;
+}
+
+message TraceSnapshot {
+  string channel = 1; // RAG_DOC, RAG_FAQ_BRIDGE, AGENT_DIRECT, HANDOFF_CARD, NO_EVIDENCE, ERROR
+  string intent = 2;
+  string retrieval_strategy = 3;
+  repeated string rewritten_queries = 4;
+  string agent_trace_json = 5;
+  string retrieved_contexts_json = 6;
+  repeated string used_source_ids = 7;
+  string answer_status = 8;
+  string rerank_status = 9;
+  string index_signature = 10;
+  int64 elapsed_ms = 11;
+  int64 rerank_ms = 12;
+  bool faq_bridged = 13;
+}
+
+message FinalReplyResult {
+  string content = 1;
+  string detail = 2;
+  string ai_reply_status = 3; // GENERATED, NO_EVIDENCE, HANDOFF, FALLBACK
+  repeated SourceCitation sources = 4;
+  CardPayload card = 5;
+  TraceSnapshot trace = 6;
+}
+
+message FallbackHandoff {
+  string message = 1;
+  string error_code = 2;
+  CardPayload card = 3;
+  TraceSnapshot trace = 4;
+}
+
+message AgentReplyEvent {
+  oneof payload {
+    StreamDelta delta = 1;
+    FinalReplyResult final = 2;
+    FallbackHandoff fallback = 3;
+  }
+}
+
+message ListKnowledgeDocumentsRequest {
+  string marker = 1;
+  int32 limit = 2;
+  string prefix = 3;
+}
+
+message KnowledgeDocumentSummary {
+  string key = 1;
+  string doc_id = 2;
+  string title = 3;
+  string product = 4;
+  int64 size = 5;
+  string updated_at = 6;
+  string etag = 7;
+}
+
+message ListKnowledgeDocumentsResponse {
+  repeated KnowledgeDocumentSummary items = 1;
+  string next_marker = 2;
+  bool has_more = 3;
+}
+
+message GetKnowledgeDocumentRequest {
+  string key = 1;
+}
+
+message SaveKnowledgeDocumentRequest {
+  string key = 1;
+  string content = 2;
+  string title = 3;
+  string product = 4;
+}
+
+message KnowledgeDocumentDetail {
+  string key = 1;
+  string doc_id = 2;
+  string title = 3;
+  string product = 4;
+  string source_url = 5;
+  string content = 6;
+  int64 size = 7;
+  string updated_at = 8;
+}
+
+message TriggerKnowledgeRefreshRequest {
+  string key = 1; // 为空表示全量增量刷新，非空表示单文档刷新
+  bool force_full = 2;
+}
+
+message GetKnowledgeRefreshStatusRequest {}
+
+message KnowledgeRefreshStatus {
+  string status = 1; // IDLE, RUNNING, SUCCEEDED, FAILED
+  string mode = 2;
+  int32 total_docs = 3;
+  int32 processed_docs = 4;
+  int32 parent_chunks = 5;
+  int32 child_chunks = 6;
+  string index_signature = 7;
+  string error_message = 8;
+  string started_at = 9;
+  string finished_at = 10;
+}
+
+message SearchKnowledgeRequest {
+  string query = 1;
+  string previous_question = 2;
+  string product = 3;
+  int32 top_k = 4;
+  repeated FaqBridgeCandidate faq_candidates = 5;
+}
+
+message SearchKnowledgeResponse {
+  repeated SourceCitation hits = 1;
+  repeated string rewritten_queries = 2;
+  string rerank_status = 3;
+  int64 elapsed_ms = 4;
+  int64 rerank_ms = 5;
+  string index_signature = 6;
+  string retrieved_contexts_json = 7;
+}
+
+message EvalSampleInput {
+  string id = 1;
+  string user_input = 2;
+  string response = 3;
+  repeated string retrieved_contexts = 4;
+  string reference = 5;
+  string expected_behavior = 6;
+  string status = 7;
+  string actual_channel = 8;
+}
+
+message ScoreRagBatchRequest {
+  repeated EvalSampleInput samples = 1;
+  repeated string metrics = 2;
+  double timeout_seconds = 3;
+  int32 concurrency = 4;
+}
+
+message EvalSampleScore {
+  string id = 1;
+  map<string, double> scores = 2; // 仅写入非空指标分值
+  repeated string null_metrics = 3;
+  map<string, string> errors = 4;
+  string metric_details_json = 5;
+  string review = 6;
+}
+
+message ScoreRagBatchResponse {
+  string judge_config_json = 1;
+  string judge_fingerprint = 2;
+  repeated EvalSampleScore results = 3;
+}

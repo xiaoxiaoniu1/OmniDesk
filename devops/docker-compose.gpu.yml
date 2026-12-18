@@ -1,0 +1,16 @@
+# Windows (Docker Desktop WSL2 + NVIDIA GPU) 与 Linux (nvidia-container-toolkit) GPU 加速覆盖文件
+# 启动命令：
+#   cd devops
+#   docker compose --profile rag-models -f docker-compose.yml -f docker-compose.gpu.yml up -d
+services:
+  rag-models:
+    environment:
+      RAG_DEVICE: cuda
+      RAG_USE_FP16: "true"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
