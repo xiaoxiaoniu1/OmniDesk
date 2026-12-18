@@ -1,0 +1,136 @@
+server:
+  http_port: 8091
+  ws_port: 8092
+  grpc_tool_port: 50052
+  api_version: v1
+  cross_origin: "*"
+
+auth:
+  admin:
+    code_ttl_seconds: 300
+    code_cooldown_seconds: 60
+    code_max_attempts: 5
+    access_token_ttl_seconds: 1800
+    session_ttl_seconds: 604800
+    session_cookie_name: admin_session
+    session_cookie_secure: false
+    mail_from: "1056635191@qq.com"
+    smtp_host: "smtp.qq.com"
+    smtp_port: 465
+    smtp_user: "1056635191@qq.com"
+    smtp_pass: ""
+  customer:
+    access_token_ttl_seconds: 1800
+    session_ttl_seconds: 604800
+    session_cookie_name: customer_session
+    session_cookie_secure: false
+
+mysql:
+  dsn: "root:123456@tcp(127.0.0.1:13306)/customer_service?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai"
+  max_open_conns: 50
+  max_idle_conns: 10
+
+redis:
+  addr: "127.0.0.1:16379"
+  password: ""
+  db: 0
+  pool_size: 20
+
+kafka:
+  enabled: true
+  brokers:
+    - "127.0.0.1:9092"
+  topic_realtime: "omnidesk.im.realtime"
+  topic_ai_reply: "omnidesk.ai.reply"
+  consumer_group: "omnidesk-backend-go"
+
+ai_engine:
+  grpc_addr: "127.0.0.1:50051"
+  rag_models_url: "http://127.0.0.1:18080"
+
+kodo:
+  enabled: false
+  access_key: ""
+  secret_key: ""
+  bucket: "zhinengkefu"
+  region: "z2"
+  domain: ""
+  allow_http: false
+
+im:
+  ticket_ttl_seconds: 60
+  session_ttl_seconds: 90
+  message_max_length: 4000
+  faq_suggestions_limit: 8
+  note_max_length: 2000
+  history_page_size: 50
+  outbox_poll_millis: 300
+  outbox_batch_size: 20
+  outbox_lease_seconds: 30
+  outbox_max_attempts: 10
+  outbox_retention_hours: 24
+  maintenance_millis: 30000
+  reader_idle_seconds: 60
+  writer_idle_seconds: 20
+  auth_cache_seconds: 5
+  max_frame_bytes: 65536
+  max_pending_sync_events: 200
+  send_permits_per_second: 12
+  local_reply_enabled: true
+  reply_lease_seconds: 120
+  reply_timeout_seconds: 60
+  history_limit: 20
+  assign:
+    enabled: true
+    lease_seconds: 15
+    sweep_millis: 60000
+    sweep_batch: 50
+    max_wait_minutes: 5
+    alert_wait_minutes: 2
+
+faq:
+  enabled: true
+  suggestions_limit: 8
+  index_refresh_millis: 10000
+  top_k: 10
+  min_exact_length: 6
+  high_score: 3.5
+  low_score: 2.5
+  high_margin: 1.10
+  low_margin: 1.10
+  min_coverage: 0.45
+  min_char_sim: 0.30
+  semantic_enabled: true
+  semantic_high_score: 0.86
+  semantic_hybrid_score: 0.78
+  semantic_min_gap: 0.04
+  semantic_candidate_score: 0.68
+  semantic_top_k: 5
+  rag_bridge_limit: 3
+  query_log_enabled: true
+  log_raw_question: true
+  query_log_retention_days: 90
+  hot_enabled: true
+  hot_first_screen_slots: 4
+  hot_ttl_days: 7
+  hot_top_limit: 50
+  negative_cache_enabled: true
+  negative_cache_ttl_seconds: 300
+  hit_cache_enabled: true
+  hit_cache_ttl_seconds: 300
+  local_cache_max_size: 2048
+
+ticket:
+  enabled: true
+  invoice_require_confirm: true
+  dedup_window_minutes: 10
+  status_query_limit: 5
+  session_state_ttl_seconds: 46800
+
+eval:
+  enabled: true
+  score_timeout_seconds: 180
+  score_concurrency: 2
+  default_cases_path: "../docs/rag-retrieval-cases.jsonl"
+  trace_enabled: true
+  trace_retention_days: 30
