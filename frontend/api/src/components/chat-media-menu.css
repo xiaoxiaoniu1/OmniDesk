@@ -1,0 +1,50 @@
+/* 附件面板参与底部布局，展开时聊天区自然缩小。 */
+.cs-media-panel {
+  display: flex;
+  gap: 24px;
+  box-sizing: border-box;
+  min-height: 140px;
+  padding: 20px 24px;
+  border-top: 1px solid var(--color-line-1, #e3e7ed);
+  background: var(--footer-bg, #f6f7f9);
+}
+
+.cs-media-entry {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.cs-media-option {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 50px;
+  height: 50px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  color: #4c667e;
+}
+
+.cs-media-panel .cs-media-option {
+  background: var(--color-fill-1, #fff);
+}
+
+.cs-media-caption {
+  color: var(--color-text-2, #697583);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.cs-media-panel .cs-media-option:hover,
+.cs-media-panel .cs-media-option:focus-visible {
+  background: #f1f6fc;
+}
+
+button.cs-media-trigger-open[aria-expanded="true"] {
+  box-shadow: inset 0 0 0 1px #8db7ef;
+  background: #f1f7ff;
+  color: #2d76cb;
+}

@@ -1,0 +1,245 @@
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--app-bg, #fff);
+}
+
+#root {
+  display: flex;
+}
+
+.ChatApp,
+.cs-login {
+  flex: 1;
+  min-width: 0;
+}
+
+.cs-hidden {
+  display: none;
+}
+
+.cs-photo {
+  width: 100%;
+  max-height: 180px;
+  object-fit: cover;
+  border-radius: 12px;
+}
+
+.cs-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.cs-md-blocks {
+  gap: 8px;
+}
+
+/* 输入联想：浮在输入框上方，不占对话区高度 */
+.cs-faq-picker {
+  position: absolute;
+  right: 8px;
+  bottom: 100%;
+  left: 8px;
+  z-index: 20;
+  margin-bottom: 6px;
+}
+
+.cs-faq-picker-card {
+  box-sizing: border-box;
+  width: 100%;
+  max-height: 45vh;
+  overflow-y: auto;
+  padding: 4px 12px;
+  border: 1px solid #e5e6eb;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 12px 32px rgba(31, 35, 41, 0.16);
+}
+
+.cs-faq-picker-card .ListItem {
+  padding: 9px 2px;
+  border-top: 1px solid #f2f3f5;
+}
+
+.cs-faq-picker-card .ListItem:first-child {
+  border-top: none;
+}
+
+.cs-faq-product {
+  margin-left: 8px;
+  font-size: 11px;
+  color: #86909c;
+  white-space: nowrap;
+}
+
+.cs-thumb {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 8px;
+}
+
+.cs-msg .Card,
+.cs-msg .FileCard {
+  max-width: 36rem;
+}
+
+/* FAQ 入口卡片：更像菜单，不像一排表单按钮 */
+.cs-faq-card {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 30rem;
+  padding: 14px 14px 10px;
+  border: 1px solid #eef0f3;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 6px 24px rgba(31, 35, 41, 0.06);
+}
+
+.cs-faq-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 2px 10px;
+}
+
+.cs-faq-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: #eaf1ff;
+  color: #3370ff;
+  font-size: 13px;
+  font-weight: 600;
+  flex: 0 0 auto;
+}
+
+.cs-faq-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #1f2329;
+  line-height: 1.3;
+}
+
+.cs-faq-subtitle {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #8f959e;
+  line-height: 1.4;
+}
+
+.cs-faq-list {
+  margin: 0;
+}
+
+.cs-faq-item {
+  padding: 10px 4px;
+  border-top: 1px solid #f2f3f5;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.cs-faq-item:first-child {
+  border-top: none;
+}
+
+.cs-faq-item:hover {
+  background: #f7f9fc;
+}
+
+.cs-faq-item .ListItem-content {
+  display: block;
+  min-width: 0;
+}
+
+.cs-faq-question {
+  display: block;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #1f2329;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.cs-faq-item .Icon {
+  color: #b8bec7;
+  flex: 0 0 auto;
+}
+
+.cs-faq-item--disabled {
+  opacity: 0.55;
+  cursor: default;
+  pointer-events: none;
+}
+
+.cs-status {
+  display: flex;
+  justify-content: flex-end;
+  min-height: 1px;
+  margin-top: 2px;
+}
+
+.cs-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(0, 0, 0, 0.12);
+  border-top-color: rgba(0, 0, 0, 0.45);
+  border-radius: 50%;
+  animation: cs-spin 0.8s linear infinite;
+}
+
+@keyframes cs-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.cs-pending {
+  gap: 4px;
+  margin-right: 8px;
+}
+
+/* 移动端按窄屏排版，桌面只作为兼容宽度 */
+@media (max-width: 767px) {
+  #root {
+    height: 100dvh;
+  }
+
+  .cs-faq-card {
+    max-width: none;
+    padding: 12px 10px 8px;
+    border-radius: 14px;
+  }
+
+  .cs-faq-title {
+    font-size: 14px;
+  }
+
+  .cs-faq-question {
+    font-size: 13px;
+  }
+
+  .cs-msg .Card,
+  .cs-msg .FileCard {
+    max-width: 100%;
+  }
+
+  .cs-faq-picker {
+    right: 6px;
+    left: 6px;
+  }
+
+  .cs-faq-picker-card {
+    max-height: 42vh;
+  }
+}

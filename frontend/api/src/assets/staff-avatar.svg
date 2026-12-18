@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="staffBg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#14B8A6"/>
+      <stop offset="1" stop-color="#0F766E"/>
+    </linearGradient>
+  </defs>
+  <circle cx="64" cy="64" r="62" fill="url(#staffBg)"/>
+  <path d="M34 64v-4a30 30 0 0 1 60 0v4" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round"/>
+  <rect x="25" y="56" width="14" height="24" rx="7" fill="#FFFFFF"/>
+  <rect x="89" y="56" width="14" height="24" rx="7" fill="#FFFFFF"/>
+  <path d="M94 78v4a14 14 0 0 1-14 14H68" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round"/>
+  <rect x="55" y="90" width="18" height="10" rx="5" fill="#CCFBF1"/>
+  <circle cx="53" cy="63" r="4" fill="#CCFBF1"/>
+  <circle cx="75" cy="63" r="4" fill="#CCFBF1"/>
+  <path d="M55 74c3.5 3.5 14.5 3.5 18 0" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round"/>
+</svg>
