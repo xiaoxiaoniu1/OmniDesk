@@ -4,45 +4,7 @@
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-    subgraph Clients["双端前端 (React 19 + TypeScript)"]
-        C_API["客户会话端 (:5173)\nChatUI"]
-        C_ADM["坐席与运营后台 (:8000)\nAnt Design Pro / X"]
-    end
-
-    subgraph GoBackend["Go 核心业务与实时网关 (backend-go)"]
-        G_HTTP["Gin HTTP API (:8091)\n双端鉴权 / 会话 / 工单 / 运营管理"]
-        G_WS["WebSocket 网关 (:8092)\n读写双协程 / seq 保序 / 断线补拉"]
-        G_FAQ["FAQ 检索内核\nSmartCN HHMM + Bleve BM25 + singleflight"]
-        G_BUS["Outbox Relay & Kafka 消费组\n实时帧投递 / 坐席分配 / 副作用对账 / Cron"]
-        G_TOOL["BusinessTool gRPC (:50052)\n幂等工单读写 & 会话转人工"]
-    end
-
-    subgraph PyEngine["Python AI 与知识评测服务"]
-        P_AI["ai-python (:50051 gRPC)\n原生 LangGraph 编排 + PGVector 混合检索 + RAGAS"]
-        P_MOD["tools/rag-models (:18080)\nBGE-M3 (Dense+Sparse) / Reranker / BERT"]
-    end
-
-    subgraph Infra["数据与消息基础设施"]
-        MQ[["Kafka 4.2 (KRaft)\nomnidesk.im.realtime / omnidesk.ai.reply"]]
-        MY[("MySQL 8.0 (:13306)\n31 张核心业务表")]
-        RD[("Redis 6.2 (:16379)\n令牌 / 路由租约 / Lua 锁 / ZSet 热词")]
-        PG[("PostgreSQL 16 + pgvector (:15432)\n父子切片 + 1024维向量 + 稀疏倒排表")]
-    end
-
-    C_API & C_ADM <-->|"REST + HttpOnly Cookie"| G_HTTP
-    C_API & C_ADM <-->|"WebSocket JSON 信封"| G_WS
-    G_HTTP --> G_FAQ
-    G_HTTP & G_WS & G_BUS & G_TOOL <--> MY
-    G_HTTP & G_WS & G_FAQ & G_BUS <--> RD
-    G_BUS <--> MQ
-    G_BUS <-->|"gRPC Server-Streaming\n(流式思考+正文 & Context 级联取消)"| P_AI
-    G_HTTP -->|"gRPC Unary (知识同步 / 评测跑批)"| P_AI
-    P_AI -->|"gRPC Unary (携带 operation_id)"| G_TOOL
-    P_AI <--> PG
-    P_AI & G_FAQ -->|"HTTP Embedding / Rerank"| P_MOD
-```
+![OmniDesk System Architecture](docs/images/omnidesk-architecture.jpg)
 
 ## 核心工程特性
 
