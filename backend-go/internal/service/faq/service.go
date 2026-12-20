@@ -19,6 +19,7 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/errcode"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/ids"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/logger"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/redislock"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
@@ -30,6 +31,7 @@ var _ port.FAQPort = (*Service)(nil)
 
 const (
 	defaultIndexName = "faq"
+	rebuildLockKey   = "faq:index:rebuild:lock"
 	hotClickKey      = "faq:hot:click"
 	hotExposeKey     = "faq:hot:expose"
 	missMarker       = "__MISS__"
@@ -48,6 +50,7 @@ type l1CacheEntry struct {
 type Service struct {
 	db     *gorm.DB
 	rdb    *redis.Client
+	locks  *redislock.Manager
 	cfg    config.FAQConfig
 	engine *faqengine.Engine
 
@@ -75,6 +78,7 @@ func NewService(db *gorm.DB, rdb *redis.Client, cfg config.FAQConfig, ragModelsU
 	svc := &Service{
 		db:      db,
 		rdb:     rdb,
+		locks:   redislock.New(rdb),
 		cfg:     cfg,
 		engine:  faqengine.NewEngine(ragModelsURL, 10*time.Second),
 		l1Cache: l1,
@@ -547,6 +551,25 @@ func (s *Service) RefreshIndexIfChanged(ctx context.Context, force bool) error {
 		return nil
 	}
 
+	// 多实例后台刷新或强制重建时尝试持 Watchdog 分布式锁，避免多节点并发打满向量侧车与状态表；
+	// 冷启动（curSnap == nil）时各节点仍需独立加载进程内内存快照。
+	var rebuildLease *redislock.Lease
+	if s.rdb != nil && s.locks != nil && curSnap != nil {
+		lease, lockErr := s.locks.Acquire(ctx, rebuildLockKey, redislock.NewOwner(), redislock.Options{
+			Lease:    30 * time.Second,
+			Watchdog: true,
+		})
+		if errors.Is(lockErr, redislock.ErrNotAcquired) && !force {
+			return nil
+		}
+		if lockErr == nil {
+			rebuildLease = lease
+			defer func() {
+				_ = rebuildLease.Release(context.Background())
+			}()
+		}
+	}
+
 	// 2. 加载全表 ENABLED 标准问与对应同义问
 	var itemRows []model.FAQItem
 	if err := s.db.WithContext(ctx).
@@ -599,16 +622,18 @@ func (s *Service) RefreshIndexIfChanged(ctx context.Context, force bool) error {
 		return err
 	}
 
-	// 4. 回写文档数与构建完成时间
-	now := time.Now()
-	_ = s.db.WithContext(ctx).
-		Model(&model.FAQIndexState{}).
-		Where("index_name = ?", defaultIndexName).
-		Updates(map[string]any{
-			"doc_count": nextSnap.Size(),
-			"built_at":  &now,
-			"status":    "READY",
-		}).Error
+	// 4. 仅在仍持有重建租约（或本地无锁模式）时回写文档数与构建完成时间
+	if rebuildLease == nil || rebuildLease.Held(ctx) == nil {
+		now := time.Now()
+		_ = s.db.WithContext(ctx).
+			Model(&model.FAQIndexState{}).
+			Where("index_name = ?", defaultIndexName).
+			Updates(map[string]any{
+				"doc_count": nextSnap.Size(),
+				"built_at":  &now,
+				"status":    "READY",
+			}).Error
+	}
 
 	logger.L().Info("faq memory index swapped",
 		zap.Int64("version", state.Version),

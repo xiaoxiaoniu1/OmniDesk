@@ -33,7 +33,7 @@ class IntentDecision:
     """Intent classification result with provenance tier, score, and optional sub-intent."""
 
     intent: IntentType
-    source: str  # RULE, BERT, LLM, MEDIA_FAST_PATH, FALLBACK
+    source: str  # RULE, BERT, LLM, MEDIA_FAST_PATH, WO_MEDIA_STICKY, FALLBACK
     confidence: float | None = None
     elapsed_ms: int = 0
     sub_intent: str = ""
@@ -112,8 +112,84 @@ STRONG_WORK_ORDER_CUE = re.compile(
 PUNCTUATION_STRIP_RE = re.compile(r"[\s，,。.!！?？~～、；;]+")
 
 
+INVOICE_STICKY_CUE = re.compile(
+    r"(发票|开票|专票|专用发票|税号|纳税人识别号|发票抬头|转账凭证|付款凭证|电子回单|对公转账|invoice\.)",
+    re.IGNORECASE,
+)
+
+BUG_STICKY_CUE = re.compile(
+    r"(bug\s*工单|提个?\s*bug|报个?\s*bug|反馈\s*bug|提交\s*bug|故障工单|报错截图|复现步骤|补充截图|闪退|崩溃|bug\.general)",
+    re.IGNORECASE,
+)
+
+COMPLETED_WORK_ORDER_CUE = re.compile(
+    r"(工单提交成功|已为您提交.*工单|已成功创建.*工单|工单已取消|已为您取消.*工单)",
+    re.IGNORECASE,
+)
+
+
 def has_strong_work_order_cue(text: str) -> bool:
     return bool(text and STRONG_WORK_ORDER_CUE.search(text))
+
+
+def infer_sticky_work_order_sub_intent(
+    history: Sequence[Any] | None,
+    media_summaries: Sequence[Any] | None = None,
+    max_lookback_messages: int = 6,
+) -> str:
+    """Infer active work-order sub-intent (`WORK_ORDER_INVOICE` or `WORK_ORDER_BUG`) for pure-media follow-ups.
+
+    Scans recent conversation turns in reverse chronological order so that a screenshot/video
+    uploaded right after an agent asks for invoice receipts or bug reproduction screenshots
+    stays pinned to the active work-order flow (`WO_MEDIA_STICKY`), while stopping if the
+    most recent work-order turn already reached completion/cancellation.
+    """
+    if history:
+        inspected = 0
+        # Skip trailing pure-media customer placeholders belonging to the current turn itself
+        trailing_current = True
+        for item in reversed(history):
+            sender = (
+                str(item.get("sender_type") or "")
+                if isinstance(item, dict)
+                else str(getattr(item, "sender_type", "") or "")
+            ).upper()
+            content = (
+                str(item.get("content") or "")
+                if isinstance(item, dict)
+                else str(getattr(item, "content", "") or "")
+            ).strip()
+
+            if trailing_current and sender in ("CUSTOMER", "USER") and content in ("", "[图片]", "[视频]", "[附件]"):
+                continue
+            trailing_current = False
+
+            if sender not in ("CUSTOMER", "AI", "USER", "ASSISTANT") or not content:
+                continue
+
+            inspected += 1
+            if inspected > max_lookback_messages:
+                break
+
+            if sender in ("AI", "ASSISTANT") and COMPLETED_WORK_ORDER_CUE.search(content):
+                break
+            if INVOICE_STICKY_CUE.search(content):
+                return "WORK_ORDER_INVOICE"
+            if BUG_STICKY_CUE.search(content):
+                return "WORK_ORDER_BUG"
+
+    # Secondary check on vision summary when the uploaded image itself is clearly a payment/tax voucher
+    if media_summaries:
+        for ms in media_summaries:
+            summary_txt = (
+                str(ms.get("summary") or "")
+                if isinstance(ms, dict)
+                else str(getattr(ms, "summary", "") or "")
+            )
+            if re.search(r"(电子回单|转账凭证|付款回单|增值税专用发票|纳税人识别号)", summary_txt):
+                return "WORK_ORDER_INVOICE"
+
+    return ""
 
 
 def match_rule_fast_path(text: str) -> tuple[IntentType, str] | None:

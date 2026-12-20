@@ -396,3 +396,124 @@ func TestEventBusFallbackHandoffAndKafkaUnreachableFallback(t *testing.T) {
 		t.Fatalf("expected AgentTask status FAILED on FallbackHandoff, got %s", task.Status)
 	}
 }
+
+func TestEventBusSupplementCoalescingPreemptionAndInstantRelay(t *testing.T) {
+	env := testutil.NewEnv(t)
+	sqlDB, _ := env.DB.DB()
+	sqlDB.SetMaxOpenConns(1)
+
+	// 故意将 OutboxPollMillis 设为 10 秒，验证第一轮被追问抢占后无需依赖 Outbox 退避轮询，即可在持锁态原地 0ms 接力最新轮次
+	cfg := &config.Config{
+		Kafka: config.KafkaConfig{Enabled: false},
+		IM: config.IMConfig{
+			OutboxPollMillis:    10000,
+			OutboxBatchSize:     10,
+			OutboxLeaseSeconds:  10,
+			OutboxMaxAttempts:   5,
+			ReplyLeaseSeconds:   30,
+			ReplyTimeoutSeconds: 10,
+		},
+	}
+
+	firstEntered := make(chan struct{})
+	secondSent := make(chan struct{})
+	var mu sync.Mutex
+	var seenQuestions []string
+
+	ai := &mockAIEngine{
+		streamFn: func(_ context.Context, req *aiv1.AgentReplyRequest, onEvent func(*aiv1.AgentReplyEvent) error) error {
+			mu.Lock()
+			callIdx := len(seenQuestions)
+			seenQuestions = append(seenQuestions, req.GetUserQuestion())
+			mu.Unlock()
+
+			if callIdx == 0 {
+				close(firstEntered)
+				<-secondSent
+				// 此时客户已发出第二条补充消息，onEvent 会检测到 GenerationID 已被抢占并立即返回 context.Canceled
+				if err := onEvent(&aiv1.AgentReplyEvent{
+					Payload: &aiv1.AgentReplyEvent_Delta{
+						Delta: &aiv1.StreamDelta{ChunkSeq: 1, CumulativeText: "旧轮次草稿"},
+					},
+				}); err != nil {
+					return err
+				}
+			}
+
+			return onEvent(&aiv1.AgentReplyEvent{
+				Payload: &aiv1.AgentReplyEvent_Final{
+					Final: &aiv1.FinalReplyResult{
+						Content:       "已为您记录完整开票信息：" + req.GetUserQuestion(),
+						AiReplyStatus: "GENERATED",
+					},
+				},
+			})
+		},
+	}
+
+	rt := &mockRealtime{}
+	signer := kodo.NewSigner(cfg.Kodo)
+	bus := eventbus.NewBus(cfg, env.DB, env.RDB, signer, rt, nil, ai, nil, nil)
+	chatSvc := imservice.NewChatService(cfg, env.DB, env.RDB, signer, nil, nil, bus, rt, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bus.Start(ctx)
+	defer bus.Stop()
+
+	custID := ids.NewID()
+	conv, err := chatSvc.OpenForCustomer(ctx, custID)
+	if err != nil {
+		t.Fatalf("OpenForCustomer: %v", err)
+	}
+
+	msg1, err := chatSvc.SendMessage(ctx, port.ActorCustomer, custID, conv.ConversationID, ids.NewID(), "我要申请开具专票", nil)
+	if err != nil {
+		t.Fatalf("SendMessage 1: %v", err)
+	}
+	<-firstEntered
+
+	msg2, err := chatSvc.SendMessage(ctx, port.ActorCustomer, custID, conv.ConversationID, ids.NewID(), "税号是 91110108MA001234XY", nil)
+	if err != nil {
+		t.Fatalf("SendMessage 2: %v", err)
+	}
+	close(secondSent)
+
+	// 在 1.5 秒内（远小于 10 秒 OutboxPollMillis）应通过原地 Relay 完成第二轮合并回复落库
+	var aiReply model.IMMessage
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := env.DB.Where("source_generation_id = ?", *msg2.TurnGenerationID).First(&aiReply).Error; err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if aiReply.MessageID == "" {
+		t.Fatal("expected instant in-lock relay to persist AI reply for generation 2 without waiting for 10s outbox poll")
+	}
+
+	// 验证第一轮 AgentTask 已标为 ABANDONED 且未产生孤儿 AI 消息
+	var firstTask model.AgentTask
+	if err := env.DB.Where("generation_id = ?", *msg1.TurnGenerationID).First(&firstTask).Error; err != nil {
+		t.Fatalf("load first task: %v", err)
+	}
+	if firstTask.Status != "ABANDONED" {
+		t.Fatalf("expected preempted first task status ABANDONED, got %s", firstTask.Status)
+	}
+	var firstMsgCount int64
+	env.DB.Model(&model.IMMessage{}).Where("source_generation_id = ?", *msg1.TurnGenerationID).Count(&firstMsgCount)
+	if firstMsgCount != 0 {
+		t.Fatalf("expected 0 persisted AI messages for preempted generation 1, got %d", firstMsgCount)
+	}
+
+	// 验证第二轮收到的提问自动聚合了连续两条客户消息
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenQuestions) < 2 {
+		t.Fatalf("expected 2 AI invocations (initial + relay), got %v", seenQuestions)
+	}
+	wantCoalesced := "我要申请开具专票；税号是 91110108MA001234XY"
+	if seenQuestions[1] != wantCoalesced {
+		t.Fatalf("expected coalesced follow-up question %q, got %q", wantCoalesced, seenQuestions[1])
+	}
+}

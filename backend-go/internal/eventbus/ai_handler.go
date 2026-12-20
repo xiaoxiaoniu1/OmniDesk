@@ -8,28 +8,22 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	aiv1 "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/ai/v1"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/model"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/ids"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/redislock"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	imservice "github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/service/im"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/ws"
 	"gorm.io/gorm"
 )
 
-const agentLockPrefix = "im:agent:lock:"
-
-var (
-	errConversationLocked = errors.New("conversation agent lock busy")
-	unlockLuaScript       = redis.NewScript(`
-if redis.call("get", KEYS[1]) == ARGV[1] then
-	return redis.call("del", KEYS[1])
-else
-	return 0
-end
-`)
+const (
+	agentLockPrefix = "im:agent:lock:"
+	maxRelayDepth   = 5
 )
+
+var errConversationLocked = errors.New("conversation agent lock busy")
 
 type aiRequestFields struct {
 	ConversationID string
@@ -76,58 +70,73 @@ func (b *Bus) historyLimit() int {
 	return 20
 }
 
-func (b *Bus) acquireConversationLock(ctx context.Context, convID string) (string, bool) {
-	if b.rdb == nil {
-		return "no-redis", true
+func (b *Bus) acquireConversationLease(ctx context.Context, convID string) (*redislock.Lease, bool) {
+	leaseDur := b.outboxLeaseDuration(ws.EventAIReplyRequested)
+	if leaseDur < 5*time.Second {
+		leaseDur = 30 * time.Second
 	}
-	token := ids.NewID()
-	lease := b.outboxLeaseDuration(ws.EventAIReplyRequested)
-	ok, err := b.rdb.SetNX(ctx, agentLockPrefix+convID, token, lease).Result()
-	if err != nil || !ok {
-		return "", false
+	if b.locks == nil {
+		return redislock.AcquireNoop(agentLockPrefix+convID, redislock.NewOwner()), true
 	}
-	return token, true
-}
-
-func (b *Bus) releaseConversationLock(convID, token string) {
-	if b.rdb == nil || token == "" || token == "no-redis" {
-		return
+	lease, err := b.locks.Acquire(ctx, agentLockPrefix+convID, redislock.NewOwner(), redislock.Options{
+		Lease:    leaseDur,
+		Watchdog: true,
+	})
+	if err != nil {
+		return nil, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = unlockLuaScript.Run(ctx, b.rdb, []string{agentLockPrefix + convID}, token).Result()
+	return lease, true
 }
 
 // handleAIReplyRequested 处理 ai.reply.requested 事件：
-// 1. 获取会话级分布式锁 im:agent:lock:{convId}；
-// 2. 校验小会话仍处于 OPEN & AI_AGENT 且 current_generation_id 匹配；
-// 3. 优先经过 port.FAQPort 匹配（DirectHit 时直接落库 FAQ 回复 + Outbox + EvalTrace）；
-// 4. 未直中时创建 RUNNING AgentTask，拉取历史、签名附件链接、FAQ 桥接候选与生效提示词，流式调用 AiEnginePort.StreamAgentReply；
-// 5. StreamDelta 实时推送 ai.message.delta 给客户；
-// 6. FinalReplyResult / FallbackHandoff 在单事务内分配 next_seq、落库 AI im_message + im_outbox (message.created + ai.message.finish) + 更新 agent_task + 记录 EvalTrace。
+// 1. 获取带 Watchdog 自动续期的会话级分布式锁 im:agent:lock:{convId}；
+// 2. 支持用户连续追问合并（自动聚合末尾连续未回复客户文本与图片/视频附件）；
+// 3. 若流式生成期间用户继续补充新消息导致 GenerationID 被抢占，当前轮立即取消并标为 ABANDONED，
+//    随后在持锁状态下原地零延迟接力（Relay，最多 5 层）执行最新 GenerationID，消除 Outbox 退避等待空窗。
 func (b *Bus) handleAIReplyRequested(ctx context.Context, env kafkaOutboxEnvelope) error {
-	fields, ok := parseAIReplyRequestPayload(env.PayloadJSON)
+	initial, ok := parseAIReplyRequestPayload(env.PayloadJSON)
 	if !ok {
 		return nil
 	}
-
-	// 幂等检查：该 generation_id 是否已生成过 AI 消息
-	if b.generationAlreadyPersisted(ctx, fields.GenerationID) {
+	if b.generationAlreadyPersisted(ctx, initial.GenerationID) {
 		return nil
 	}
 
-	// 1. 获取每大会话 Redis 互斥锁 im:agent:lock:{convId}
-	lockToken, locked := b.acquireConversationLock(ctx, fields.ConversationID)
+	// 1. 获取带 Watchdog 自动续期的每大会话 Redis 互斥锁
+	lease, locked := b.acquireConversationLease(ctx, initial.ConversationID)
 	if !locked {
-		// 若该轮次已被更新的消息或转人工取代，则直接结束无需重试；否则交由 Outbox 稍后重试
-		if _, alive := b.loadAliveAgentSession(ctx, fields.ConversationID, fields.GenerationID); !alive {
+		if _, alive := b.loadAliveAgentSession(ctx, initial.ConversationID, initial.GenerationID); !alive {
 			return nil
 		}
 		return errConversationLocked
 	}
-	defer b.releaseConversationLock(fields.ConversationID, lockToken)
+	defer func() {
+		_ = lease.Release(context.Background())
+	}()
 
-	// 2. 抢锁后二次校验幂等与会话存活
+	// 2. 在同一把会话锁租约下执行当前轮次，若中途发生追问抢占则原地零延迟接力最新轮次
+	cur := initial
+	for depth := 0; depth <= maxRelayDepth; depth++ {
+		if err := lease.Held(ctx); err != nil {
+			return errConversationLocked
+		}
+		if err := b.executeSingleAgentTurn(ctx, lease, cur); err != nil {
+			return err
+		}
+		if depth >= maxRelayDepth || lease.Held(ctx) != nil {
+			break
+		}
+		next, hasPending := b.findPendingRelayTurn(ctx, cur.ConversationID, cur.GenerationID)
+		if !hasPending {
+			break
+		}
+		cur = next
+	}
+	return nil
+}
+
+func (b *Bus) executeSingleAgentTurn(ctx context.Context, lease *redislock.Lease, fields *aiRequestFields) error {
+	// 1. 抢锁/接力后校验幂等与会话存活；若在抢锁期间客户已连发新消息，交给外层 Relay 立即接管最新 GenerationID
 	if b.generationAlreadyPersisted(ctx, fields.GenerationID) {
 		return nil
 	}
@@ -140,15 +149,19 @@ func (b *Bus) handleAIReplyRequested(ctx context.Context, env kafkaOutboxEnvelop
 	if err := b.db.WithContext(ctx).Where("message_id = ?", fields.UserMessageID).First(&userMsg).Error; err != nil {
 		return nil
 	}
-	userWire := imservice.ParseMessageWire(userMsg)
-	userQuestion := strings.TrimSpace(userWire.Content)
 	started := time.Now()
+
+	// 2. 构建会话历史，并自动聚合末尾连续多条未回复客户追问文本与媒体附件
+	historyProto, currentAttsProto, coalescedQuestion := b.buildHistoryAttachmentsAndQuestion(
+		ctx, sess.ConversationID, sess.SessionID, userMsg,
+	)
+	userQuestion := coalescedQuestion
 
 	rt, faqPort, aiEngine, promptReader, evalRecorder, _ := b.getDeps()
 
-	// 3. 优先咨询 Go 进程内 FAQPort（纯文本消息）
+	// 3. 优先咨询 Go 进程内 FAQPort（仅限无媒体附件的纯文本提问）
 	var bridgeCandidates []*aiv1.FaqBridgeCandidate
-	if faqPort != nil && userMsg.MessageType == imservice.MsgTypeText && len(userWire.Attachments) == 0 && userQuestion != "" {
+	if faqPort != nil && len(currentAttsProto) == 0 && userQuestion != "" {
 		decision, err := faqPort.MatchQuestion(ctx, fields.ConversationID, sess.CustomerID, userQuestion, "")
 		if err == nil && decision != nil {
 			if decision.DirectHit && decision.MatchedFAQ != nil && strings.TrimSpace(decision.MatchedFAQ.AnswerShort) != "" {
@@ -175,9 +188,6 @@ func (b *Bus) handleAIReplyRequested(ctx context.Context, env kafkaOutboxEnvelop
 	if err := b.db.WithContext(ctx).Create(&agentTask).Error; err != nil {
 		return err
 	}
-
-	// 5. 构建 AgentReplyRequest（历史对话、当前附件签名链接、FAQ 候选、生效提示词）
-	historyProto, currentAttsProto := b.buildHistoryAndAttachments(ctx, sess.ConversationID, sess.SessionID, userMsg.Seq, userMsg.MessageID)
 
 	var sysPrompts, promptRevs map[string]string
 	if promptReader != nil {
@@ -211,11 +221,28 @@ func (b *Bus) handleAIReplyRequested(ctx context.Context, env kafkaOutboxEnvelop
 	replyCtx, cancel := context.WithTimeout(ctx, b.replyTimeoutDuration())
 	defer cancel()
 
+	// 监听 Watchdog 锁丢失通道：一旦 Redis 租约意外丢失，立即中止正在进行的 gRPC 推理流
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	if lease != nil {
+		go func() {
+			select {
+			case <-lease.Lost():
+				cancel()
+			case <-replyCtx.Done():
+			case <-watchDone:
+			}
+		}()
+	}
+
 	var streamErr error
 	if aiEngine != nil {
 		streamErr = aiEngine.StreamAgentReply(replyCtx, req, func(ev *aiv1.AgentReplyEvent) error {
 			if ev == nil {
 				return nil
+			}
+			if lease != nil && lease.Held(replyCtx) != nil {
+				return context.Canceled
 			}
 			if delta := ev.GetDelta(); delta != nil {
 				if _, stillAlive := b.loadAliveAgentSession(replyCtx, fields.ConversationID, fields.GenerationID); !stillAlive {
@@ -256,7 +283,18 @@ func (b *Bus) handleAIReplyRequested(ctx context.Context, env kafkaOutboxEnvelop
 		}
 	}
 
-	// 若中途客户转人工或被新消息抢占导致轮次不再存活，将 AgentTask 标为 ABANDONED 并安全退出
+	// 若中途锁租约丢失，标为 ABANDONED 并退回 Outbox 重试
+	if lease != nil && lease.Held(ctx) != nil {
+		finNow := time.Now()
+		_ = b.db.WithContext(ctx).Model(&model.AgentTask{}).Where("task_id = ?", agentTask.TaskID).Updates(map[string]any{
+			"status":      "ABANDONED",
+			"updated_at":  finNow,
+			"finished_at": finNow,
+		}).Error
+		return errConversationLocked
+	}
+
+	// 若中途客户转人工或连发新消息导致轮次被抢占，标为 ABANDONED 并返回 nil，由外层循环立即原地 Relay 最新轮次
 	if _, stillAlive := b.loadAliveAgentSession(ctx, fields.ConversationID, fields.GenerationID); !stillAlive {
 		finNow := time.Now()
 		_ = b.db.WithContext(ctx).Model(&model.AgentTask{}).Where("task_id = ?", agentTask.TaskID).Updates(map[string]any{
@@ -295,6 +333,51 @@ func (b *Bus) handleAIReplyRequested(ctx context.Context, env kafkaOutboxEnvelop
 	}
 
 	return b.persistAgentOutcome(ctx, *sess, userMsg, agentTask.TaskID, fields.GenerationID, userQuestion, promptRevs, finalRes, fallbackRes, started, evalRecorder)
+}
+
+func (b *Bus) findPendingRelayTurn(ctx context.Context, convID, excludedGenID string) (*aiRequestFields, bool) {
+	now := time.Now()
+	var humanCnt int64
+	_ = b.db.WithContext(ctx).Model(&model.IMSession{}).
+		Where("conversation_id = ? AND session_kind = ? AND status = ? AND expires_at > ? AND mode IN ?",
+			convID, imservice.KindHuman, imservice.StatusOpen, now, []string{imservice.ModeQueueing, imservice.ModeHumanAgent}).
+		Count(&humanCnt).Error
+	if humanCnt > 0 {
+		return nil, false
+	}
+
+	var sess model.IMSession
+	if err := b.db.WithContext(ctx).
+		Where("conversation_id = ? AND session_kind = ? AND status = ? AND mode = ? AND expires_at > ?",
+			convID, imservice.KindAgent, imservice.StatusOpen, imservice.ModeAIAgent, now).
+		Order("id DESC").
+		First(&sess).Error; err != nil {
+		return nil, false
+	}
+	if sess.CurrentGenerationID == nil {
+		return nil, false
+	}
+	nextGen := strings.TrimSpace(*sess.CurrentGenerationID)
+	if !imservice.IsValidID(nextGen) || nextGen == excludedGenID {
+		return nil, false
+	}
+	if b.generationAlreadyPersisted(ctx, nextGen) {
+		return nil, false
+	}
+
+	var latestMsg model.IMMessage
+	if err := b.db.WithContext(ctx).
+		Where("conversation_id = ? AND session_id = ? AND sender_type = ?",
+			convID, sess.SessionID, imservice.SenderCustomer).
+		Order("seq DESC").
+		First(&latestMsg).Error; err != nil {
+		return nil, false
+	}
+	return &aiRequestFields{
+		ConversationID: convID,
+		UserMessageID:  latestMsg.MessageID,
+		GenerationID:   nextGen,
+	}, true
 }
 
 func (b *Bus) persistDirectFAQReply(
@@ -635,15 +718,14 @@ func (b *Bus) persistAgentOutcome(
 	return nil
 }
 
-func (b *Bus) buildHistoryAndAttachments(
+func (b *Bus) buildHistoryAttachmentsAndQuestion(
 	ctx context.Context,
 	convID, sessID string,
-	untilSeq int64,
-	currentMsgID string,
-) ([]*aiv1.HistoryMessage, []*aiv1.AttachmentMeta) {
+	userMsg model.IMMessage,
+) ([]*aiv1.HistoryMessage, []*aiv1.AttachmentMeta, string) {
 	var rows []model.IMMessage
 	_ = b.db.WithContext(ctx).
-		Where("conversation_id = ? AND session_id = ? AND seq <= ?", convID, sessID, untilSeq).
+		Where("conversation_id = ? AND session_id = ? AND seq <= ?", convID, sessID, userMsg.Seq).
 		Order("seq DESC").
 		Limit(b.historyLimit()).
 		Find(&rows).Error
@@ -673,8 +755,6 @@ func (b *Bus) buildHistoryAndAttachments(
 	}
 
 	history := make([]*aiv1.HistoryMessage, 0, len(wires))
-	var currentAtts []*aiv1.AttachmentMeta
-
 	for _, w := range wires {
 		if w.MessageType == imservice.MsgTypeWelcome || w.MessageType == imservice.MsgTypeCard {
 			continue
@@ -685,17 +765,13 @@ func (b *Bus) buildHistoryAndAttachments(
 			if objKey := attKeyMap[a.ID]; objKey != "" && b.signer != nil {
 				signedURL = b.signer.PrivateDownloadURL(objKey, 2*time.Hour)
 			}
-			meta := &aiv1.AttachmentMeta{
+			protoAtts = append(protoAtts, &aiv1.AttachmentMeta{
 				AttachmentId: a.ID,
 				Name:         a.Name,
 				Mime:         a.Mime,
 				Size:         a.Size,
 				SignedUrl:    signedURL,
-			}
-			protoAtts = append(protoAtts, meta)
-			if w.MessageID == currentMsgID {
-				currentAtts = append(currentAtts, meta)
-			}
+			})
 		}
 		history = append(history, &aiv1.HistoryMessage{
 			MessageId:   w.MessageID,
@@ -707,7 +783,58 @@ func (b *Bus) buildHistoryAndAttachments(
 			CreatedAtMs: w.ServerTime,
 		})
 	}
-	return history, currentAtts
+
+	// 从历史尾部向前回溯同一小会话中连续未回复的 CUSTOMER 消息，合并文本片段与全部附件
+	firstPendingIdx := len(history)
+	for idx := len(history) - 1; idx >= 0; idx-- {
+		if history[idx].GetSenderType() != imservice.SenderCustomer {
+			break
+		}
+		firstPendingIdx = idx
+	}
+
+	userWire := imservice.ParseMessageWire(userMsg)
+	fallbackQuestion := strings.TrimSpace(userWire.Content)
+	if firstPendingIdx >= len(history) {
+		return history, nil, fallbackQuestion
+	}
+
+	pendingMsgs := history[firstPendingIdx:]
+	var currentAtts []*aiv1.AttachmentMeta
+	seenAtt := make(map[string]struct{})
+	var textPieces []string
+	hasNonEmptyText := false
+
+	for _, pm := range pendingMsgs {
+		for _, att := range pm.GetAttachments() {
+			if id := att.GetAttachmentId(); id != "" {
+				if _, exists := seenAtt[id]; !exists {
+					seenAtt[id] = struct{}{}
+					currentAtts = append(currentAtts, att)
+				}
+			}
+		}
+		txt := strings.TrimSpace(pm.GetContent())
+		if txt != "" {
+			hasNonEmptyText = true
+			textPieces = append(textPieces, txt)
+		} else if len(pm.GetAttachments()) > 0 {
+			if pm.GetMessageType() == imservice.MsgTypeVideo {
+				textPieces = append(textPieces, "[视频]")
+			} else {
+				textPieces = append(textPieces, "[图片]")
+			}
+		}
+	}
+
+	// 若用户连续上传纯图片/视频未打字，保留空字符串以触发下游多模态粘性快速通道；否则用中文分号合并连发追问
+	if !hasNonEmptyText {
+		return history, currentAtts, ""
+	}
+	if len(pendingMsgs) == 1 {
+		return history, currentAtts, fallbackQuestion
+	}
+	return history, currentAtts, strings.Join(textPieces, "；")
 }
 
 func (b *Bus) generationAlreadyPersisted(ctx context.Context, generationID string) bool {

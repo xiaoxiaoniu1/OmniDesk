@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -37,6 +39,26 @@ class KnowledgeDocSummary:
     etag: str
 
 
+class KnowledgeETagMismatchError(Exception):
+    """Raised when optimistic concurrency ETag check fails during knowledge document save."""
+
+
+_QINIU_BLOCK_SIZE = 4 * 1024 * 1024
+
+
+def compute_qiniu_etag(raw_bytes: bytes) -> str:
+    """Compute Qiniu Kodo compatible ETag (0x16 + SHA-1 for <=4MiB; 0x96 + block SHA-1 tree for >4MiB)."""
+    if len(raw_bytes) <= _QINIU_BLOCK_SIZE:
+        digest = b"\x16" + hashlib.sha1(raw_bytes).digest()
+    else:
+        block_digests = [
+            hashlib.sha1(raw_bytes[offset : offset + _QINIU_BLOCK_SIZE]).digest()
+            for offset in range(0, len(raw_bytes), _QINIU_BLOCK_SIZE)
+        ]
+        digest = b"\x96" + hashlib.sha1(b"".join(block_digests)).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii")
+
+
 @dataclass(slots=True)
 class KnowledgeDocDetail:
     """Full document detail backing `KnowledgeDocumentDetail` protobuf message."""
@@ -49,6 +71,7 @@ class KnowledgeDocDetail:
     content: str
     size: int
     updated_at: str
+    etag: str = ""
 
 
 def _iso_utc(ts: float) -> str:
@@ -203,13 +226,14 @@ class KodoSyncManager:
         summaries: list[KnowledgeDocSummary] = []
         for key, (file_path, etag) in catalog.items():
             try:
-                raw = file_path.read_text(encoding="utf-8")
+                raw_bytes = file_path.read_bytes()
+                raw = raw_bytes.decode("utf-8")
                 stat = file_path.stat()
                 parsed = parse_markdown_document(raw, key=key, strict_hash=False)
                 doc_id = parsed.doc_id if parsed else file_path.stem
                 title = parsed.title if parsed else file_path.stem
                 product = parsed.product if parsed else ""
-                eff_etag = etag or sha256_hex(raw)[:16]
+                eff_etag = etag or compute_qiniu_etag(raw_bytes)
                 if terms:
                     haystack = f"{key} {doc_id} {title} {product}".lower()
                     if not all(term in haystack for term in terms):
@@ -250,11 +274,13 @@ class KodoSyncManager:
         return page, next_marker, has_more
 
     def get_document(self, key: str) -> KnowledgeDocDetail:
-        """Read a single knowledge document's metadata and body."""
-        resolved_key, file_path, _ = self._resolve_existing_file(key)
-        raw = file_path.read_text(encoding="utf-8")
+        """Read a single knowledge document's metadata, body, and canonical ETag."""
+        resolved_key, file_path, manifest_etag = self._resolve_existing_file(key)
+        raw_bytes = file_path.read_bytes()
+        raw = raw_bytes.decode("utf-8")
         stat = file_path.stat()
         parsed = parse_markdown_document(raw, key=resolved_key, strict_hash=False)
+        eff_etag = manifest_etag or compute_qiniu_etag(raw_bytes)
         return KnowledgeDocDetail(
             key=resolved_key,
             doc_id=parsed.doc_id if parsed else file_path.stem,
@@ -264,7 +290,27 @@ class KodoSyncManager:
             content=parsed.body if parsed else raw,
             size=stat.st_size,
             updated_at=_iso_utc(stat.st_mtime),
+            etag=eff_etag,
         )
+
+    def _history_backup_rel_key(self, norm_key: str, old_etag: str) -> str:
+        safe_etag = (old_etag or "prev").replace("/", "_").replace("\\", "_")
+        key_hash = sha256_hex(norm_key)
+        if self.object_prefix:
+            prefix_base = self.object_prefix.rstrip("/")
+            return f"{prefix_base}.history/{key_hash}/{safe_etag}.md"
+        return f".history/{key_hash}/{safe_etag}.md"
+
+    def _archive_local_history(self, norm_key: str, old_etag: str, old_bytes: bytes) -> Path:
+        root = self._ensure_root()
+        safe_etag = (old_etag or "prev").replace("/", "_").replace("\\", "_")
+        backup_path = (root / ".history" / sha256_hex(norm_key) / f"{safe_etag}.md").resolve()
+        if not backup_path.is_relative_to(root):
+            raise ValueError("Unsafe history backup path")
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        if not backup_path.exists():
+            backup_path.write_bytes(old_bytes)
+        return backup_path
 
     async def save_document(
         self,
@@ -273,15 +319,18 @@ class KodoSyncManager:
         content: str,
         title: str = "",
         product: str = "",
+        expected_etag: str = "",
     ) -> KnowledgeDocDetail:
-        """Save or update a Markdown knowledge document locally (and upload to Qiniu Kodo if enabled)."""
+        """Save or update a Markdown document with optional ETag CAS check and `.history/` backup."""
         norm_key = _validate_relative_key(key)
         if not content or not content.strip():
             raise ValueError("Document content must not be empty")
         if len(content.encode("utf-8")) > 2 * 1024 * 1024:
             raise ValueError("Document content exceeds 2 MiB limit")
 
+        existing_bytes: bytes | None = None
         existing_raw: str | None = None
+        current_etag = ""
         target_path: Path
         snapshot_dir, manifest_map = self._read_snapshot_manifest()
         if snapshot_dir is not None and norm_key in manifest_map:
@@ -290,11 +339,24 @@ class KodoSyncManager:
             if not target_path.is_relative_to(self._ensure_root()):
                 raise ValueError("Unsafe manifest path")
             if target_path.is_file():
-                existing_raw = target_path.read_text(encoding="utf-8")
+                existing_bytes = target_path.read_bytes()
+                existing_raw = existing_bytes.decode("utf-8")
+                current_etag = str(manifest_map[norm_key].get("etag") or "") or compute_qiniu_etag(existing_bytes)
         else:
             target_path = self._safe_resolve_under_root(norm_key)
             if target_path.is_file():
-                existing_raw = target_path.read_text(encoding="utf-8")
+                existing_bytes = target_path.read_bytes()
+                existing_raw = existing_bytes.decode("utf-8")
+                current_etag = compute_qiniu_etag(existing_bytes)
+
+        clean_expected = (expected_etag or "").strip()
+        if clean_expected:
+            if existing_bytes is None or current_etag != clean_expected:
+                raise KnowledgeETagMismatchError("文档已被其他人更新，请刷新加载最新版本后再保存")
+            if self.kodo_configured:
+                remote_etag = await asyncio.to_thread(self._stat_kodo_etag_sync, norm_key)
+                if remote_etag and remote_etag != clean_expected:
+                    raise KnowledgeETagMismatchError("云端文档版本已变更，请刷新加载最新版本后再保存")
 
         rendered = render_markdown_with_frontmatter(
             content,
@@ -307,18 +369,29 @@ class KodoSyncManager:
         if parsed is None:
             raise ValueError("Saved document failed zh-CN ready validation")
 
+        # 覆盖旧文档前，自动将上一版完整 Markdown 备份至 .history/<sha256(key)>/<old_etag>.md
+        if existing_bytes is not None:
+            backup_file = self._archive_local_history(norm_key, current_etag, existing_bytes)
+            if self.kodo_configured:
+                backup_remote_key = self._history_backup_rel_key(norm_key, current_etag)
+                await asyncio.to_thread(self._upload_to_kodo_sync, backup_file, backup_remote_key)
+
+        rendered_bytes = rendered.encode("utf-8")
+        new_etag = compute_qiniu_etag(rendered_bytes)
+
         target_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target_path.parent / f".tmp-{uuid.uuid4().hex}.md"
         try:
-            tmp_path.write_text(rendered, encoding="utf-8")
+            tmp_path.write_bytes(rendered_bytes)
             tmp_path.replace(target_path)
         finally:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
 
-        # Update snapshot manifest hashes if managed by current.json
+        # Update snapshot manifest hashes & ETag if managed by current.json
         if snapshot_dir is not None and norm_key in manifest_map:
-            file_hash = sha256_hex(target_path.read_bytes())
+            file_hash = sha256_hex(rendered_bytes)
+            manifest_map[norm_key]["etag"] = new_etag
             manifest_map[norm_key]["content_sha256"] = parsed.content_sha256
             manifest_map[norm_key]["file_sha256"] = file_hash
             self._rewrite_snapshot_manifest(snapshot_dir, list(manifest_map.values()))
@@ -336,6 +409,7 @@ class KodoSyncManager:
             content=parsed.body,
             size=stat.st_size,
             updated_at=_iso_utc(stat.st_mtime),
+            etag=new_etag,
         )
 
     def _rewrite_snapshot_manifest(self, snapshot_dir: Path, docs: list[dict[str, Any]]) -> None:
@@ -387,6 +461,16 @@ class KodoSyncManager:
         if not self.kodo_configured:
             return 0
         return await asyncio.to_thread(self._sync_from_kodo_sync, single_key)
+
+    def _stat_kodo_etag_sync(self, key: str) -> str:
+        import qiniu
+
+        auth = qiniu.Auth(self.config.qiniu_kodo_access_key, self.config.qiniu_kodo_secret_key)
+        bucket_mgr = qiniu.BucketManager(auth)
+        ret, info = bucket_mgr.stat(self.config.qiniu_kodo_bucket, key)
+        if info.status_code == 200 and isinstance(ret, dict):
+            return str(ret.get("hash") or "")
+        return ""
 
     def _upload_to_kodo_sync(self, local_file: Path, key: str) -> None:
         import qiniu

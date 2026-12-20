@@ -27,6 +27,7 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/middleware"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/kodo"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/logger"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/redislock"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/response"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	agentgovsvc "github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/service/agentgov"
@@ -102,7 +103,11 @@ func New(cfg *config.Config, db *gorm.DB, rdb *redis.Client, aiOverride port.AiE
 	// 4. 初始化工单 8 场景状态机、Agent 副作用 WAL/自动补偿、知识库管理及内部工具 gRPC 服务
 	ticketSvc := ticketsvc.NewService(db, cfg.Ticket, kodoSigner)
 	agentGovSvc := agentgovsvc.NewService(db, ticketSvc)
-	knowledgeSvc := knowledgesvc.NewService(aiEngine)
+	var knowledgeOpts []knowledgesvc.Option
+	if rdb != nil {
+		knowledgeOpts = append(knowledgeOpts, knowledgesvc.WithRedisLock(redislock.New(rdb)))
+	}
+	knowledgeSvc := knowledgesvc.NewService(aiEngine, knowledgeOpts...)
 	toolServer := grpcserver.NewToolServer(ticketSvc, agentGovSvc, imBundle.Handoff)
 	grpcSrv := grpcserver.NewGRPCServer(toolServer)
 

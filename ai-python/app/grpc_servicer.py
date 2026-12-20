@@ -15,7 +15,7 @@ from app.clients.bge_models import BgeModelsClient
 from app.clients.llm import LLMClient
 from app.config import AppConfig
 from app.eval.ragas_runner import RagasRunner
-from app.rag.kodo_sync import KodoSyncManager
+from app.rag.kodo_sync import KnowledgeETagMismatchError, KodoSyncManager
 from app.rag.pgvector_store import PgVectorStore
 from app.rag.retriever import KnowledgeRetriever
 from omnidesk.ai.v1 import ai_engine_pb2, ai_engine_pb2_grpc
@@ -191,6 +191,7 @@ class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
                 content=detail.content,
                 size=detail.size,
                 updated_at=detail.updated_at,
+                etag=detail.etag,
             )
         except FileNotFoundError as exc:
             await context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
@@ -210,6 +211,7 @@ class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
                 content=request.content,
                 title=request.title,
                 product=request.product,
+                expected_etag=request.expected_etag,
             )
             return ai_engine_pb2.KnowledgeDocumentDetail(
                 key=detail.key,
@@ -220,7 +222,11 @@ class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
                 content=detail.content,
                 size=detail.size,
                 updated_at=detail.updated_at,
+                etag=detail.etag,
             )
+        except KnowledgeETagMismatchError as exc:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+            raise
         except ValueError as exc:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise

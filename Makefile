@@ -32,7 +32,7 @@ test-go:
 
 # 运行 Python AI 引擎单元测试
 test-py:
-	cd ai-python && uv run pytest -v
+	cd ai-python && uv run python -m pytest -v
 
 # 全栈后端测试一键回归
 test: test-go test-py
@@ -41,4 +41,4 @@ test: test-go test-py
 bench:
 	cd backend-go && go test -v -run TestRealFeishuCorpusEvalAndBench ./internal/service/faq/...
 	cd backend-go && go test -v -run TestWebSocketAndOutboxEndToEndLatencyBenchmark ./internal/app/...
-	cd ai-python && uv run pytest -v -s tests/test_live_eval_benchmark.py
+	cd ai-python && uv run python -m pytest -v -s tests/test_live_eval_benchmark.py

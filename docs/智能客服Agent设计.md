@@ -12,12 +12,12 @@
 
 1. **Go 核心网关与事件总线（`backend-go/`）**：
    - 负责客户端 HTTP/WebSocket 接入、消息持久化与连续 `seq` 分配、`im_outbox` 投递与 Kafka（`omnidesk.ai.reply`，支持本地协程无缝降级）消费。
-   - 在消费 `ai.reply.requested` 时通过 Redis `SETNX` 获取大会话级互斥锁 `im:agent:lock:{conversationId}`，优先咨询进程内无锁 `Bleve` FAQ 引擎（高置信命中时 0 次大模型调用直接落库回复）。
+   - 在消费 `ai.reply.requested` 时通过 `pkg/redislock` 获取带 Watchdog 自动续期与 `Lost()` 通道监听的大会话级互斥锁 `im:agent:lock:{conversationId}`，自动合并客户在同会话末尾连续发出的多条补充文本与媒体附件，优先咨询进程内无锁 `SmartCN + Bleve` FAQ 引擎（高置信命中时 0 次大模型调用直接落库回复）；若流式生成期间客户继续连发新消息触发 `GenerationID` 抢占，立即取消旧流并在持锁状态下零延迟原地接力（Relay）最新轮次。
    - 未直中 FAQ 时创建 `RUNNING` 状态的 `agent_task`，组装最近历史消息、七牛云 Kodo 私有附件临时签名 URL、FAQ 灰区桥接候选与当前生效提示词，通过 `port.AiEnginePort.StreamAgentReply` 发起服务端流式 gRPC 调用。
    - 边接收 `StreamDelta` 边向客户在线 WebSocket 连接实时推送 `ai.message.delta`（不进 Outbox，不占 `seq`）；收到终态 `FinalReplyResult` 或 `FallbackHandoff` 后，在单个 GORM 数据库事务内完成会话存活校验、`im_message` 落库、`message.created` 与 `ai.message.finish` Outbox 写入、`agent_task` 终态及 `user_visible = 1` 更新。
 2. **Python AI 编排引擎（`ai-python/`）**：
    - 暴露异步 `AiEngineService` gRPC 服务（`:50051`），无状态承载 `AgentOrchestrator`（基于原生 `langgraph.graph.StateGraph`）。
-   - 执行会话历史预算压缩、火山方舟（Volcengine Ark）多模态附件视觉摘要提取、三级意图路由（规则 -> 本地 BERT -> 轻量 LLM）、PGVector 父子块稠密+稀疏混合检索及 ReAct 工具循环。
+   - 执行会话历史预算压缩、火山方舟（Volcengine Ark）多模态附件视觉摘要提取、三级意图路由（规则 -> 本地 BERT -> 轻量 LLM）及多轮工单草稿期纯媒体粘性路由（`WO_MEDIA_STICKY`）、PGVector 父子块稠密+稀疏混合检索及 ReAct 工具循环。
    - 涉及建单、撤单、查单与转人工等业务操作时，严禁直连 MySQL，统一携带确定性幂等单号 `operation_id` 回调 Go 内部 `BusinessToolService` gRPC 服务（`:50052`）。
 
 > **说明**：思考过程（`reasoning`）仅通过 WebSocket `ai.message.delta` 实时推送给在线页面展示，**不写入 `im_message` 表**；断线重连按 `seq` 补拉时仅同步最终确认的 AI 回复消息。排队中（`QUEUEING`）、人工接待中（`HUMAN_AGENT`）或坐席发出的消息不会触发 AI 模型。

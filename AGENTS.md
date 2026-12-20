@@ -9,7 +9,7 @@ OmniDesk 后端采用 **`Go（核心业务与实时网关） + Python（AI 编�
 - **`backend-go/`（Go 1.24+，唯一业务写库事实源）**：
   - 独占客户端连接入口：HTTP REST 服务（`:8091`）与独立 WebSocket 实时网关（`:8092`）。
   - 独占 MySQL 31 张核心业务表的写事务（用户与坐席鉴权、会话与 `seq` 连续消息序号、Transactional Outbox、工单 8 场景乐观锁状态机、`agent_task`/`agent_operation` 副作用 WAL 与补偿、动态 Cron 调度）。
-  - 承载进程内高频 FAQ 检索内核（`Bleve` CJK BM25 + `atomic.Pointer` 无锁快照热切换 + `singleflight` + 二级缓存）。
+  - 承载进程内高频 FAQ 检索内核（纯 Go `SmartCN` HHMM 中文分词 + `Bleve` BM25 + `atomic.Pointer` 无锁快照热切换 + `singleflight` + 二级缓存）。
   - 暴露内部 `BusinessToolService` gRPC 服务（`:50052`），供 Python Agent 携带幂等 `operation_id` 回调建单、撤单、查单与转人工。
 - **`ai-python/`（Python 3.11+，无状态/轻状态 AI 引擎）**：
   - 暴露 `AiEngineService` 异步 gRPC 服务（`:50051`），支持 `StreamAgentReply` 服务端流式推送思考（`reasoning`）与回答分片（`text`）及 `Context` 级联取消。
@@ -36,13 +36,13 @@ backend-go/
     ├── adapter/pygrpc/      外部能力适配器（路线 A: Python gRPC；后续路线 B 可并列新增原生 Go 适配器）
     ├── middleware/          TraceID、Panic 恢复、CORS、Admin/Customer 双端 Bearer 鉴权中间件
     ├── model/               与 devops/mysql/sql/final.sql 一一对应的 GORM 表模型
-    ├── faqengine/           Bleve CJK 内存索引快照与评分算法
+    ├── faqengine/           SmartCN HHMM 纯 Go 中文分词、Bleve 内存索引快照与 Okapi BM25 评分算法
     ├── ws/                  WebSocket 握手验票、读写双协程连接、分片注册表与 Redis 路由租约
-    ├── eventbus/            Transactional Outbox 租约领取 + Kafka 生产/消费组（带本地降级能力）
+    ├── eventbus/            Transactional Outbox 租约领取 + Kafka 生产/消费组 + 连续追问合并与即时接力
     ├── grpcserver/          内部 BusinessToolService gRPC 服务端实现
     ├── service/<domain>/    核心领域业务与事务控制（禁止接收 gin.Context 或 http.Request）
     ├── handler/<domain>/    Gin HTTP 控制器（参数校验、Cookie 读写、调用 service、输出统一 Response）
-    └── pkg/                 无业务状态的基础设施工具（errcode、response、ids、logger、kodo）
+    └── pkg/                 无业务状态的基础设施工具（errcode、response、ids、logger、kodo、redislock）
 ```
 
 ### 关键工程约束

@@ -270,7 +270,7 @@ func TestRealFeishuCorpusEvalAndBench(t *testing.T) {
 	t.Logf("Bleve CJK in-memory snapshot build time (496 docs + %d variants): %v", len(indexedVariants), buildDur)
 
 	// 评估不同 HighScore 阈值下：盲测集命中率、已答 Top1 准确率、全局错答率、Top3 召回率
-	for _, hs := range []float64{1.5, 2.0, 2.5, 3.0, 3.5, 4.0} {
+	for _, hs := range []float64{3.5, 6.0, 9.0, 12.0, 15.0} {
 		answered, correct, wrong, top3Hit := 0, 0, 0, 0
 		for _, q := range heldOutQueries {
 			hits := snap.Search(faqengine.Normalize(q.Question), "", 10)

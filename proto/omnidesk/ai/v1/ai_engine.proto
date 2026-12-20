@@ -198,6 +198,7 @@ message SaveKnowledgeDocumentRequest {
   string content = 2;
   string title = 3;
   string product = 4;
+  string expected_etag = 5; // 可选乐观锁 ETag：非空时校验当前文档版本一致才允许覆盖并归档旧版
 }
 
 message KnowledgeDocumentDetail {
@@ -209,6 +210,7 @@ message KnowledgeDocumentDetail {
   string content = 6;
   int64 size = 7;
   string updated_at = 8;
+  string etag = 9;
 }
 
 message TriggerKnowledgeRefreshRequest {

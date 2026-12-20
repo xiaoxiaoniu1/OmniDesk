@@ -4,20 +4,25 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	aiv1 "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/ai/v1"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/errcode"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/redislock"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 const (
-	maxDocBytes   = 2 * 1024 * 1024
-	maxKeyLen     = 2048
-	maxKeywordLen = 200
+	maxDocBytes           = 2 * 1024 * 1024
+	maxKeyLen             = 2048
+	maxKeywordLen         = 200
+	knowledgeWriteLockKey = "knowledge:documents:write"
+	knowledgeWriteLease   = 30 * time.Second
 )
 
 // SaveDocumentRequest 对应 PUT /api/admin/rag/document 请求体。
@@ -75,14 +80,48 @@ type RefreshResponse struct {
 	DocumentKey *string `json:"documentKey"`
 }
 
+// Option 配置知识库管理服务的可选依赖（如 Watchdog 分布式写锁）。
+type Option func(*Service)
+
+// WithRedisLock 注入分布式写锁管理器，使文档编辑保存与索引刷新全局互斥。
+func WithRedisLock(locks *redislock.Manager) Option {
+	return func(s *Service) {
+		s.locks = locks
+	}
+}
+
 // Service 通过 port.AiEnginePort 统一代理云端 RAG 知识文档管理与向量索引刷新。
 type Service struct {
 	aiEngine port.AiEnginePort
+	locks    *redislock.Manager
 }
 
 // NewService 构造后台 RAG 知识库管理服务。
-func NewService(aiEngine port.AiEnginePort) *Service {
-	return &Service{aiEngine: aiEngine}
+func NewService(aiEngine port.AiEnginePort, opts ...Option) *Service {
+	svc := &Service{aiEngine: aiEngine}
+	for _, fn := range opts {
+		if fn != nil {
+			fn(svc)
+		}
+	}
+	return svc
+}
+
+func (s *Service) acquireWriteLease(ctx context.Context) (*redislock.Lease, error) {
+	if s.locks == nil {
+		return nil, nil
+	}
+	lease, err := s.locks.Acquire(ctx, knowledgeWriteLockKey, redislock.NewOwner(), redislock.Options{
+		Lease:    knowledgeWriteLease,
+		Watchdog: true,
+	})
+	if errors.Is(err, redislock.ErrNotAcquired) {
+		return nil, errcode.IllegalParam("正在保存文档或刷新索引，请稍后重试")
+	}
+	if err != nil {
+		return nil, errcode.Internal("知识库分布式写锁暂不可用，请检查 Redis 连接")
+	}
+	return lease, nil
 }
 
 // ListDocuments 游标分页或按关键词检索云端知识文档列表。
@@ -169,11 +208,22 @@ func (s *Service) SaveDocument(ctx context.Context, req SaveDocumentRequest) (*D
 		return nil, errcode.IllegalParam("文档版本标识过长")
 	}
 
+	lease, err := s.acquireWriteLease(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if lease != nil {
+		defer func() {
+			_ = lease.Release(context.Background())
+		}()
+	}
+
 	saved, err := s.aiEngine.SaveKnowledgeDocument(ctx, &aiv1.SaveKnowledgeDocumentRequest{
-		Key:     trimmedKey,
-		Content: req.Content,
-		Title:   strings.TrimSpace(req.Title),
-		Product: strings.TrimSpace(req.Product),
+		Key:          trimmedKey,
+		Content:      req.Content,
+		Title:        strings.TrimSpace(req.Title),
+		Product:      strings.TrimSpace(req.Product),
+		ExpectedEtag: strings.TrimSpace(req.Etag),
 	})
 	if err != nil {
 		return nil, mapGRPCError(err, "知识文档保存失败")
@@ -201,10 +251,19 @@ func (s *Service) GetRefreshStatus(ctx context.Context) (*RefreshResponse, error
 	return toRefreshResponse(st, ""), nil
 }
 
-// TriggerFullRefresh 触发异步全量/增量知识库索引刷新。
+// TriggerFullRefresh 触发异步全量/增量知识库索引刷新（与文档保存共用分布式写锁互斥）。
 func (s *Service) TriggerFullRefresh(ctx context.Context) (*RefreshResponse, error) {
 	if s.aiEngine == nil {
 		return nil, errcode.IllegalParam("AI 知识引擎未启用，无法刷新索引")
+	}
+	lease, err := s.acquireWriteLease(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if lease != nil {
+		defer func() {
+			_ = lease.Release(context.Background())
+		}()
 	}
 	st, err := s.aiEngine.TriggerKnowledgeRefresh(ctx, "", true)
 	if err != nil {
@@ -213,7 +272,7 @@ func (s *Service) TriggerFullRefresh(ctx context.Context) (*RefreshResponse, err
 	return toRefreshResponse(st, ""), nil
 }
 
-// TriggerDocumentRefresh 触发单篇知识文档增量重切分与向量更新。
+// TriggerDocumentRefresh 触发单篇知识文档增量重切分与向量更新（与文档保存共用分布式写锁互斥）。
 func (s *Service) TriggerDocumentRefresh(ctx context.Context, key string) (*RefreshResponse, error) {
 	if s.aiEngine == nil {
 		return nil, errcode.IllegalParam("AI 知识引擎未启用，无法刷新文档索引")
@@ -221,6 +280,15 @@ func (s *Service) TriggerDocumentRefresh(ctx context.Context, key string) (*Refr
 	trimmedKey := strings.TrimSpace(key)
 	if trimmedKey == "" || len(trimmedKey) > maxKeyLen {
 		return nil, errcode.IllegalParam("知识文档路径无效")
+	}
+	lease, err := s.acquireWriteLease(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if lease != nil {
+		defer func() {
+			_ = lease.Release(context.Background())
+		}()
 	}
 	st, err := s.aiEngine.TriggerKnowledgeRefresh(ctx, trimmedKey, false)
 	if err != nil {
@@ -238,7 +306,10 @@ func toDocumentResponse(doc *aiv1.KnowledgeDocumentDetail) *DocumentResponse {
 	if size <= 0 {
 		size = int64(len(content))
 	}
-	etag := contentEtag(content)
+	etag := strings.TrimSpace(doc.GetEtag())
+	if etag == "" {
+		etag = contentEtag(content)
+	}
 	meta := fmt.Sprintf("doc_id: %s\nproduct: %s\ntitle: %s\nsource_url: %s\nupdated_at: %s",
 		doc.GetDocId(), doc.GetProduct(), doc.GetTitle(), doc.GetSourceUrl(), doc.GetUpdatedAt())
 

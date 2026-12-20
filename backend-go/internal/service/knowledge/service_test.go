@@ -2,10 +2,17 @@ package knowledge_test
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	aiv1 "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/ai/v1"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/redislock"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/service/knowledge"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type stubAIEngine struct{}
@@ -35,10 +42,14 @@ func (stubAIEngine) GetKnowledgeDocument(_ context.Context, key string) (*aiv1.K
 		Product: "飞书财务",
 		Content: "# 发票指南\n支持专票。",
 		Size:    25,
+		Etag:    "etag_v1",
 	}, nil
 }
 
 func (stubAIEngine) SaveKnowledgeDocument(_ context.Context, req *aiv1.SaveKnowledgeDocumentRequest) (*aiv1.KnowledgeDocumentDetail, error) {
+	if exp := strings.TrimSpace(req.GetExpectedEtag()); exp != "" && exp != "etag_v1" {
+		return nil, status.Error(codes.FailedPrecondition, "文档已被其他人更新，请刷新加载最新版本后再保存")
+	}
 	return &aiv1.KnowledgeDocumentDetail{
 		Key:     req.GetKey(),
 		DocId:   "inv_1",
@@ -46,6 +57,7 @@ func (stubAIEngine) SaveKnowledgeDocument(_ context.Context, req *aiv1.SaveKnowl
 		Product: req.GetProduct(),
 		Content: req.GetContent(),
 		Size:    int64(len(req.GetContent())),
+		Etag:    "etag_v2",
 	}, nil
 }
 
@@ -113,5 +125,58 @@ func TestKnowledgeServiceDelegation(t *testing.T) {
 	docRef, err := svc.TriggerDocumentRefresh(ctx, "kb/feishu/zh-CN/invoice.md")
 	if err != nil || docRef.DocumentKey == nil || *docRef.DocumentKey != "kb/feishu/zh-CN/invoice.md" {
 		t.Fatalf("TriggerDocumentRefresh unexpected: %+v err=%v", docRef, err)
+	}
+}
+
+func TestKnowledgeWatchdogWriteLockAndETagMismatch(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	locks := redislock.New(rdb)
+	svc := knowledge.NewService(stubAIEngine{}, knowledge.WithRedisLock(locks))
+	ctx := context.Background()
+
+	// 1. ETag 不一致时返回业务冲突错误
+	_, err := svc.SaveDocument(ctx, knowledge.SaveDocumentRequest{
+		Key:     "kb/feishu/zh-CN/invoice.md",
+		Etag:    "stale_etag",
+		Content: "# 冲突保存\n内容。",
+	})
+	if err == nil || !strings.Contains(err.Error(), "已被其他人更新") {
+		t.Fatalf("expected ETag CAS mismatch error, got %v", err)
+	}
+
+	// 2. 当全量刷新或他人编辑持有 knowledge:documents:write 分布式写锁时，并发保存与刷新均被互斥拦截
+	heldLease, err := locks.Acquire(ctx, "knowledge:documents:write", redislock.NewOwner(), redislock.Options{
+		Lease:    5 * time.Second,
+		Watchdog: true,
+	})
+	if err != nil {
+		t.Fatalf("pre-acquire write lock: %v", err)
+	}
+
+	if _, err := svc.SaveDocument(ctx, knowledge.SaveDocumentRequest{
+		Key:     "kb/feishu/zh-CN/invoice.md",
+		Etag:    "etag_v1",
+		Content: "# 正常内容",
+	}); err == nil || !strings.Contains(err.Error(), "正在保存文档或刷新索引") {
+		t.Fatalf("expected concurrent write lock rejection on SaveDocument, got %v", err)
+	}
+
+	if _, err := svc.TriggerFullRefresh(ctx); err == nil || !strings.Contains(err.Error(), "正在保存文档或刷新索引") {
+		t.Fatalf("expected concurrent write lock rejection on TriggerFullRefresh, got %v", err)
+	}
+
+	_ = heldLease.Release(ctx)
+
+	// 3. 释放写锁后携带匹配的 ETag 可正常保存并拿到新版本 ETag
+	saved, err := svc.SaveDocument(ctx, knowledge.SaveDocumentRequest{
+		Key:     "kb/feishu/zh-CN/invoice.md",
+		Etag:    "etag_v1",
+		Content: "# 正常更新",
+	})
+	if err != nil || saved.Etag != "etag_v2" {
+		t.Fatalf("expected save success with new etag_v2 after lock release, got saved=%+v err=%v", saved, err)
 	}
 }

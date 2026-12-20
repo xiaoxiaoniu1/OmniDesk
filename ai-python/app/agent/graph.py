@@ -21,7 +21,11 @@ from app.agent.context_compactor import (
     MediaSummaryItem,
     fold_stale_observations,
 )
-from app.agent.intent import IntentClassifier, IntentType
+from app.agent.intent import (
+    IntentClassifier,
+    IntentType,
+    infer_sticky_work_order_sub_intent,
+)
 from app.agent.prompts import (
     MEDIA_HANDLING_SUFFIX,
     PLANNING_ONLY_SUFFIX,
@@ -613,9 +617,18 @@ class AgentOrchestrator:
             }
 
         if rt.media_summaries and _is_pure_media_placeholder(rt.request.user_question):
-            decision_intent = IntentType.DOMAIN_KNOWLEDGE
-            decision_source = "MEDIA_FAST_PATH"
-            sub_intent = ""
+            sticky_sub = infer_sticky_work_order_sub_intent(
+                list(rt.request.history),
+                rt.media_summaries,
+            )
+            if sticky_sub:
+                decision_intent = IntentType.WORK_ORDER
+                decision_source = "WO_MEDIA_STICKY"
+                sub_intent = sticky_sub
+            else:
+                decision_intent = IntentType.DOMAIN_KNOWLEDGE
+                decision_source = "MEDIA_FAST_PATH"
+                sub_intent = ""
             elapsed_ms = 0
         else:
             decision = await self.intent_classifier.classify(

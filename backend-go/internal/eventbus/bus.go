@@ -16,6 +16,7 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/model"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/kodo"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/logger"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/redislock"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/ws"
 	"go.uber.org/zap"
@@ -43,6 +44,7 @@ type Bus struct {
 	cfg    *config.Config
 	db     *gorm.DB
 	rdb    *redis.Client
+	locks  *redislock.Manager
 	signer *kodo.Signer
 
 	depMu        sync.RWMutex
@@ -88,6 +90,7 @@ func NewBus(
 		cfg:          cfg,
 		db:           db,
 		rdb:          rdb,
+		locks:        redislock.New(rdb),
 		signer:       signer,
 		realtimePort: realtimePort,
 		faqPort:      faqPort,

@@ -14,7 +14,7 @@ flowchart LR
     subgraph GoBackend["Go 核心业务与实时网关 (backend-go)"]
         G_HTTP["Gin HTTP API (:8091)\n双端鉴权 / 会话 / 工单 / 运营管理"]
         G_WS["WebSocket 网关 (:8092)\n读写双协程 / seq 保序 / 断线补拉"]
-        G_FAQ["FAQ 检索内核\nBleve CJK BM25 + atomic.Pointer 快照 + singleflight"]
+        G_FAQ["FAQ 检索内核\nSmartCN HHMM + Bleve BM25 + singleflight"]
         G_BUS["Outbox Relay & Kafka 消费组\n实时帧投递 / 坐席分配 / 副作用对账 / Cron"]
         G_TOOL["BusinessTool gRPC (:50052)\n幂等工单读写 & 会话转人工"]
     end
@@ -47,10 +47,10 @@ flowchart LR
 ## 核心工程特性
 
 - **高并发 IM 实时网关（Go）**：独立监听 `:8092`，握手前一次性 Ticket 原子核销；单连接读写分离双 Goroutine + 有界发送缓冲防慢连接阻塞；32 分片连接注册表配合 Redis 在线路由租约，支持多端重连按 `seq` 无缝补拉。
-- **Transactional Outbox + Kafka 最终一致性（Go）**：消息落库与 `im_outbox` 同事务提交，经内存通道即时唤醒 + 租约轮询投递至 Kafka（`omnidesk.im.realtime` / `omnidesk.ai.reply`），本地开发未开 Kafka 时支持自动无缝降级为进程内协程分发。
-- **零锁热切换 FAQ 双缓存引擎（Go）**：基于纯 Go `Bleve`（CJK 分词 BM25）与精确映射构建不可变内存快照，通过 `atomic.Pointer` 实现零锁并发读与后台无感热更新；前置本地过期 LRU + Redis 正负缓存 + `singleflight` 防缓存击穿 + ZSet 热点混排。
-- **跨语言流式推理与级联取消（Go <-> Python gRPC）**：通过 Protobuf 定义 `StreamAgentReply` 服务端流式 RPC，实时转发大模型深度思考（`reasoning`）与增量正文（`ai.message.delta`）；客户端断线或超时通过 `ctx.Done()` 沿 HTTP/2 流级联中止 Python 侧推理协程。
-- **原生 LangGraph 状态图与副作用 WAL 治理**：Python 侧执行「规则 -> BERT -> 轻量 LLM」三级意图路由、上下文预算压缩、多模态视觉摘要与 ReAct 工具循环；所有写操作回调 Go 内部 gRPC 并写入 `agent_operation` WAL，若模型断流或超时未对用户可见，Go 后台补偿协程自动回滚孤儿工单。
+- **Transactional Outbox + Kafka 最终一致性与零延迟追问接力（Go）**：消息落库与 `im_outbox` 同事务提交，经内存通道即时唤醒 + 租约轮询投递至 Kafka（`omnidesk.im.realtime` / `omnidesk.ai.reply`，未开 Kafka 时自动无缝降级为进程内协程分发）；AI 回复消费侧采用带 Watchdog 自动续期与 `Lost()` 通道感知的 Redis 分布式锁，支持用户连发追问消息/附件自动合并与流式抢占后的持锁零延迟原地接力（Relay）。
+- **零锁热切换 FAQ 双缓存引擎（Go）**：内置纯 Go 无 CGO 的 `SmartCN` 隐马尔可夫（HHMM）中文智能分词器与 `Bleve` 多字段加权 Okapi BM25 构建不可变内存快照，通过 `atomic.Pointer` 实现零锁并发读与后台无感热更新；前置本地过期 LRU + Redis 正负缓存 + `singleflight` 防缓存击穿 + ZSet 热点混排（飞书盲测集直答命中率 `94.1%`、Top-3 桥接召回率 `100%`）。
+- **跨语言流式推理、知识库 ETag 乐观锁备份与级联取消（Go <-> Python gRPC）**：通过 Protobuf 定义 `StreamAgentReply` 服务端流式 RPC，实时转发大模型深度思考（`reasoning`）与增量正文（`ai.message.delta`），客户端断线或抢占通过 `ctx.Done()` 沿 HTTP/2 流级联中止 Python 推理协程；知识库文档编辑通过 Watchdog 写锁 + 七牛标准 `ETag` 乐观并发校验（CAS）+ `.history/` 自动备份防止多人编辑踩踏。
+- **原生 LangGraph 状态图、多模态工单粘性路由与副作用 WAL 治理**：Python 侧执行「规则 -> BERT -> 轻量 LLM」三级意图路由、多轮工单草稿期纯图片/视频粘性路由（`WO_MEDIA_STICKY`）、上下文预算压缩、多模态视觉摘要与 ReAct 工具循环；所有写操作回调 Go 内部 gRPC 并写入 `agent_operation` WAL，若模型断流或超时未对用户可见，Go 后台补偿协程自动回滚孤儿工单。
 - **可拔插 AI 引擎端口（`AiEnginePort`）**：Go 业务层通过 `internal/port.AiEnginePort` 接口隔离 AI 实现，既支持当前跨语言 Python `LangGraph` 微服务，也支持后续零侵入替换为纯 Go 原生编排实现。
 
 ## 目录结构

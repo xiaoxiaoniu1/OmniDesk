@@ -1613,6 +1613,7 @@ type SaveKnowledgeDocumentRequest struct {
 	Content       string                 `protobuf:"bytes,2,opt,name=content,proto3" json:"content,omitempty"`
 	Title         string                 `protobuf:"bytes,3,opt,name=title,proto3" json:"title,omitempty"`
 	Product       string                 `protobuf:"bytes,4,opt,name=product,proto3" json:"product,omitempty"`
+	ExpectedEtag  string                 `protobuf:"bytes,5,opt,name=expected_etag,json=expectedEtag,proto3" json:"expected_etag,omitempty"` // 可选乐观锁 ETag：非空时校验当前文档版本一致才允许覆盖并归档旧版
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1675,6 +1676,13 @@ func (x *SaveKnowledgeDocumentRequest) GetProduct() string {
 	return ""
 }
 
+func (x *SaveKnowledgeDocumentRequest) GetExpectedEtag() string {
+	if x != nil {
+		return x.ExpectedEtag
+	}
+	return ""
+}
+
 type KnowledgeDocumentDetail struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
@@ -1685,6 +1693,7 @@ type KnowledgeDocumentDetail struct {
 	Content       string                 `protobuf:"bytes,6,opt,name=content,proto3" json:"content,omitempty"`
 	Size          int64                  `protobuf:"varint,7,opt,name=size,proto3" json:"size,omitempty"`
 	UpdatedAt     string                 `protobuf:"bytes,8,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	Etag          string                 `protobuf:"bytes,9,opt,name=etag,proto3" json:"etag,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1771,6 +1780,13 @@ func (x *KnowledgeDocumentDetail) GetSize() int64 {
 func (x *KnowledgeDocumentDetail) GetUpdatedAt() string {
 	if x != nil {
 		return x.UpdatedAt
+	}
+	return ""
+}
+
+func (x *KnowledgeDocumentDetail) GetEtag() string {
+	if x != nil {
+		return x.Etag
 	}
 	return ""
 }
@@ -2620,12 +2636,13 @@ const file_omnidesk_ai_v1_ai_engine_proto_rawDesc = "" +
 	"nextMarker\x12\x19\n" +
 	"\bhas_more\x18\x03 \x01(\bR\ahasMore\"/\n" +
 	"\x1bGetKnowledgeDocumentRequest\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\"z\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\"\x9f\x01\n" +
 	"\x1cSaveKnowledgeDocumentRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x18\n" +
 	"\acontent\x18\x02 \x01(\tR\acontent\x12\x14\n" +
 	"\x05title\x18\x03 \x01(\tR\x05title\x12\x18\n" +
-	"\aproduct\x18\x04 \x01(\tR\aproduct\"\xde\x01\n" +
+	"\aproduct\x18\x04 \x01(\tR\aproduct\x12#\n" +
+	"\rexpected_etag\x18\x05 \x01(\tR\fexpectedEtag\"\xf2\x01\n" +
 	"\x17KnowledgeDocumentDetail\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x15\n" +
 	"\x06doc_id\x18\x02 \x01(\tR\x05docId\x12\x14\n" +
@@ -2636,7 +2653,8 @@ const file_omnidesk_ai_v1_ai_engine_proto_rawDesc = "" +
 	"\acontent\x18\x06 \x01(\tR\acontent\x12\x12\n" +
 	"\x04size\x18\a \x01(\x03R\x04size\x12\x1d\n" +
 	"\n" +
-	"updated_at\x18\b \x01(\tR\tupdatedAt\"Q\n" +
+	"updated_at\x18\b \x01(\tR\tupdatedAt\x12\x12\n" +
+	"\x04etag\x18\t \x01(\tR\x04etag\"Q\n" +
 	"\x1eTriggerKnowledgeRefreshRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x1d\n" +
 	"\n" +
