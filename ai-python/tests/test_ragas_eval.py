@@ -1,10 +1,13 @@
 """Tests for RAGAS 0.4.4 judge fingerprint, factory wiring, white-box audit, and batch scoring."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
 import types
+from typing import Any
+from unittest.mock import AsyncMock
 
 import instructor
 from openai import AsyncOpenAI
@@ -217,3 +220,145 @@ async def test_ragas_batch_scoring_whitebox_audit_null_metrics_and_error_masking
     )
     assert metric_arguments("faithfulness", faq_sample) is None
     assert metric_arguments("factual_correctness", faq_sample) is not None
+
+
+def _sample(key: str) -> ai_engine_pb2.EvalSampleInput:
+    return ai_engine_pb2.EvalSampleInput(
+        id=key, user_input=key, response="回答", reference="参考答案", retrieved_contexts=["依据"],
+    )
+
+
+async def test_native_metrics_use_correct_formula_and_collect_judge_decisions() -> None:
+    """Drive real RAGAS collections with structured model fixtures and orthogonal answer vectors."""
+    from ragas.metrics.collections import AnswerCorrectness, FactualCorrectness
+
+    class Judge:
+        async def agenerate(self, prompt: str, response_model: type) -> Any:
+            verdict = {"statement": "断言", "reason": "有依据", "verdict": 1}
+            fixtures = {
+                "StatementGeneratorOutput": {"statements": ["断言"]},
+                "NLIStatementOutput": {"statements": [verdict]},
+                "ClaimDecompositionOutput": {"claims": ["断言"]},
+                "ClassificationWithReason": {"TP": [verdict], "FP": [], "FN": []},
+                "AnswerRelevanceOutput": {"question": "问题", "noncommittal": 0},
+                "ContextPrecisionOutput": {"reason": "相关", "verdict": 1},
+                "ContextRecallOutput": {"classifications": [{"statement": "断言", "reason": "相关", "attributed": 1}]},
+            }
+            return response_model(**fixtures[response_model.__name__])
+
+    emb = build_ragas_embeddings("http://unused", "local")
+    emb.aembed_text = AsyncMock(side_effect=lambda text: [0.0, 1.0] if text == "参考答案" else [1.0, 0.0])
+    emb.aembed_texts = AsyncMock(side_effect=lambda texts: [[1.0, 0.0] for _ in texts])
+    native = ["faithfulness", "answer_relevancy", "context_precision", "context_recall", "answer_correctness"]
+    scorers = build_scorers(Judge(), emb, [*ALL_METRICS, *native])
+    assert isinstance(scorers["answer_correctness"], AnswerCorrectness)
+    assert isinstance(scorers["factual_correctness"], FactualCorrectness)
+    runner = RagasRunner(load_config(load_dotenv_files=False))
+    for names in (native, list(ALL_METRICS)):
+        request = ai_engine_pb2.ScoreRagBatchRequest(samples=[_sample("问题")], metrics=names)
+        response = await runner.score_batch(request, scorers_override=scorers)
+        result = response.results[0]
+        assert not result.errors and not result.null_metrics
+        assert set(result.scores) == set(names)
+        details = json.loads(result.metric_details_json)
+        assert set(details["_metric_seconds"]) == set(names)
+        assert details["faithfulness"]["statements"] == ["断言"]
+        assert details["faithfulness"]["verdicts"]["statements"][0]["verdict"] == 1
+        assert details[names[1]]["questions"][0]["noncommittal"] == 0
+        assert details["context_precision"]["verdicts"][0]["verdict"] == 1
+        assert details["context_recall"]["classifications"][0]["attributed"] == 1
+        assert all(result.scores[n] == 1.0 for n in names[:4])
+        if names == native:
+            assert result.scores["answer_correctness"] == 0.75
+            assert len(details["answer_correctness"]["classification"]["TP"]) == 1
+        else:
+            assert result.scores["factual_correctness"] == 1.0
+            assert len(details["factual_correctness"]["verifications"]) == 2
+
+
+async def test_batch_preserves_order_isolates_failed_metrics_and_audit() -> None:
+    running = peak = 0
+
+    class JudgeFailure(Exception):
+        pass
+
+    async def score(user_input: str, **kwargs: Any) -> float:
+        nonlocal running, peak
+        audit = METRIC_AUDIT.get()
+        assert audit is not None
+        audit["key"] = user_input
+        running += 1
+        peak = max(peak, running)
+        try:
+            await asyncio.sleep(0)
+            if user_input == "bad":
+                raise JudgeFailure("sensitive customer text")
+            if user_input == "slow":
+                await asyncio.Event().wait()
+            if user_input == "invalid":
+                return float("nan")
+            if user_input == "broken-audit":
+                audit["key"] = object()
+            return 0.625
+        finally:
+            running -= 1
+
+    keys = ["slow", "bad", "ok", "invalid", "broken-audit", "last"]
+    req = ai_engine_pb2.ScoreRagBatchRequest(
+        metrics=["faithfulness", "answer_relevancy", "faithfulness"], samples=[_sample(k) for k in keys],
+        concurrency=2, timeout_seconds=0.05,
+    )
+    scorers = {
+        "faithfulness": types.SimpleNamespace(ascore=score),
+        "answer_relevancy": types.SimpleNamespace(ascore=AsyncMock(return_value=0.0)),
+    }
+    runner = RagasRunner(load_config(load_dotenv_files=False), scorers_factory=lambda names: scorers)
+    response = await asyncio.wait_for(runner.score_batch(req), timeout=2)
+    assert peak == 2 and running == 0
+    assert METRIC_AUDIT.get() is None
+    assert [row.id for row in response.results] == keys
+    failures = {"bad": "JudgeFailure", "slow": "TimeoutError", "invalid": "ValueError"}
+    for row in response.results:
+        assert "answer_relevancy" in row.scores and row.scores["answer_relevancy"] == 0.0
+        details = json.loads(row.metric_details_json)["faithfulness"]
+        if row.id == "broken-audit":
+            assert details == {"audit_error": "InvalidAudit"}
+        else:
+            assert details == {"key": row.id}
+        if row.id in failures:
+            assert list(row.null_metrics) == ["faithfulness"]
+            assert dict(row.errors) == {"faithfulness": failures[row.id]}
+            assert "faithfulness" not in row.scores
+        else:
+            assert row.scores["faithfulness"] == 0.625
+    assert "sensitive customer text" not in str(response)
+
+
+async def test_batch_cancel_stops_active_scorers_and_never_starts_queued_samples() -> None:
+    entered = asyncio.Event()
+    calls: list[str] = []
+    stopped: set[str] = set()
+
+    async def block(user_input: str, **kwargs: Any) -> None:
+        calls.append(user_input)
+        if len(calls) == 2:
+            entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.add(user_input)
+
+    req = ai_engine_pb2.ScoreRagBatchRequest(
+        metrics=["faithfulness"], samples=[_sample(str(i)) for i in range(20)], concurrency=2,
+    )
+    runner = RagasRunner(load_config(load_dotenv_files=False))
+    task = asyncio.create_task(runner.score_batch(
+        req, scorers_override={"faithfulness": types.SimpleNamespace(ascore=block)},
+    ))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert sorted(calls) == ["0", "1"]
+    assert stopped == {"0", "1"}
+    assert METRIC_AUDIT.get() is None

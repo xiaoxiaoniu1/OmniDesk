@@ -1,17 +1,20 @@
 """Tests for 3-tier IntentClassifier, ContextCompactor, and native LangGraph AgentOrchestrator."""
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from unittest.mock import AsyncMock
 
-from app.agent.context_compactor import ContextCompactor, mask_secrets
+import pytest
+
+from app.agent.context_compactor import ContextCompactor, estimate_token_units, mask_secrets
 from app.agent.graph import AgentOrchestrator, strip_citations
 from app.agent.intent import IntentClassifier, IntentType
 from app.clients.bge_models import BertIntentResult
 from app.clients.go_tools import GoToolsClient
 from app.clients.llm import ChatStreamPiece, ChatTurnOutcome, ToolCallSpec
-from app.config import load_config
+from app.config import AppConfig, load_config
 from app.rag.retriever import RetrievalOutcome, RetrievedHit
 from omnidesk.ai.v1 import ai_engine_pb2
 from omnidesk.tool.v1 import business_tool_pb2
@@ -268,6 +271,9 @@ async def test_langgraph_react_tool_loop_streaming_deltas_and_citations() -> Non
     ]
     act_tools = [t["toolName"] for t in step_traces if t["node"] == "react_act"]
     assert act_tools == ["search_knowledge", "create_work_order"]
+    ctx = go_stub_mock.CreateWorkOrder.await_args.args[0].ctx
+    assert ctx.operation_id == "task_1:1:call_wo_1"
+    assert (ctx.tool_name, ctx.customer_id, ctx.source_message_id) == ("create_work_order", "cust_1", "msg_1")
 
 
 async def test_langgraph_query_and_cancel_work_order_tools() -> None:
@@ -363,6 +369,8 @@ async def test_langgraph_query_and_cancel_work_order_tools() -> None:
     assert final_res.card.type == "WORK_ORDER"
     assert final_res.card.title == "工单已取消"
     assert final_res.card.work_orders[0].status == "CANCELLED"
+    assert go_stub.QueryWorkOrders.await_args.args[0].customer_id == "cust_wo"
+    assert go_stub.CancelWorkOrder.await_args.args[0].ctx.operation_id == "task_wo:1:c_cancel"
 
 
 async def test_langgraph_mid_stream_abort_emits_fallback_handoff_never_final() -> None:
@@ -515,3 +523,369 @@ async def test_langgraph_inspect_attachment_access_control_and_transfer_to_human
     assert ("inspect_attachment", "OK") in statuses
     assert ("inspect_attachment", "FORBIDDEN") in statuses
     assert ("transfer_to_human", "HANDOFF") in statuses
+    assert go_stub.RequestHumanHandoff.await_args.args[0].ctx.operation_id == "task_vis:2:c_handoff"
+
+
+@pytest.mark.parametrize(
+    ("kind", "question", "history", "expected"),
+    [
+        ("video/mp4", "", "补充复现步骤和报错截图", "Bug"),
+        ("image/png", "[图片]；[视频]", "对公转账开票，请上传付款凭证", "发票"),
+    ],
+)
+async def test_graph_media_sticky_preserves_work_order_without_reclassification(
+    kind: str, question: str, history: str, expected: str,
+) -> None:
+    cfg = AppConfig()
+    model = AsyncMock(is_chat_configured=False, is_vision_configured=True)
+    model.analyze_media.return_value = '{"summary":"画面文字模糊"}'
+    model.stream_turn.return_value = ChatTurnOutcome(ok=True, text="请确认已收集的信息。")
+    classifier = AsyncMock()
+    agent = AgentOrchestrator(cfg, model, classifier, ContextCompactor(cfg, model), AsyncMock(), AsyncMock())
+    attachment = ai_engine_pb2.AttachmentMeta(attachment_id="a", mime=kind, signed_url="https://media.test/a?token=secret")
+    request = ai_engine_pb2.AgentReplyRequest(
+        user_question=question, user_message_id="trigger", current_attachments=[attachment],
+        history=[
+            ai_engine_pb2.HistoryMessage(sender_type="AI", content=history),
+            ai_engine_pb2.HistoryMessage(
+                message_id="trigger", sender_type="CUSTOMER", content=question, attachments=[attachment],
+            ),
+        ],
+    )
+    events: list[ai_engine_pb2.AgentReplyEvent] = []
+    await agent.run_stream(request, events.append)
+    classifier.classify.assert_not_awaited()
+    model.analyze_media.assert_awaited_once()
+    assert model.analyze_media.await_args.kwargs["media_type"] == kind.split("/")[0].upper()
+    model.stream_turn.assert_awaited_once()
+    args = model.stream_turn.await_args
+    assert expected in args.args[0][0]["content"] and "secret" not in str(args.args[0])
+    assert args.kwargs["on_piece"] is None and args.kwargs["early_stop_plain_chars"] == 0
+    final = events[-1].final
+    assert final.trace.intent == "WORK_ORDER"
+    assert json.loads(final.trace.agent_trace_json)[0]["toolName"] == "WO_MEDIA_STICKY"
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), ChatTurnOutcome(True, '{"summary":"伪造 [消息:missing]"}')])
+async def test_token_budget_preserves_old_slots_recent_text_and_source_boundaries(failure: object) -> None:
+    cfg = AppConfig(agent_history_char_budget=520)
+    model = AsyncMock(is_chat_configured=True, is_vision_configured=False)
+    if isinstance(failure, BaseException):
+        model.complete_chat.side_effect = failure
+    else:
+        model.complete_chat.return_value = failure
+    turns = [
+        {"message_id": "tax", "sender_type": "CUSTOMER", "content": "发票抬头：测试公司，税号：TAX123，金额：860元"},
+        {"message_id": "status", "sender_type": "AI", "content": "工单状态：待补充付款凭证"},
+        *[{"sender_type": "USER", "content": "进一步描述问题和背景" * 32} for _ in range(40)],
+        {"sender_type": "USER", "content": "token=not-for-model"},
+        {"sender_type": "USER", "content": "用户最后给出的原始补充"},
+        {"sender_type": "AI", "content": "收到"},
+        {"sender_type": "CUSTOMER", "message_id": "turn", "content": "下一步怎么办"},
+    ]
+    ctx = await ContextCompactor(cfg, model).prepare_turn_context(
+        history=turns, user_question="下一步怎么办", user_message_id="turn",
+    )
+    assert ctx.summary_used and ctx.compacted_older_count >= 40
+    texts = [m["content"] for m in ctx.history_messages]
+    assert texts[-3:] == ["用户最后给出的原始补充", "收到", "下一步怎么办"]
+    assert ctx.previous_user_question == texts[-3]
+    assert sum(map(len, texts[:-1])) <= 520
+    assert sum(map(estimate_token_units, texts[:-1])) <= 520
+    assert estimate_token_units("中文abc") == 3
+    for fact in ("[消息:tax]", "TAX123", "测试公司", "860元", "待补充付款凭证"):
+        assert fact in texts[0]
+    assert "伪造" not in str(texts) and "not-for-model" not in str(texts)
+    model.complete_chat.assert_awaited_once()
+    assert len(model.complete_chat.await_args.args[0][-1]["content"]) < 640
+
+
+async def test_vision_missing_url_partial_batch_and_failure_never_poison_cache() -> None:
+    model = AsyncMock(is_chat_configured=False, is_vision_configured=True)
+    model.analyze_media.side_effect = [
+        '[{"summary":"不应复制给第二张"}]', TimeoutError(),
+        '[{"summary":"第一张"},{"summary":"第二张"}]', '{"summary":"录屏"}',
+    ]
+    attachments = [
+        {"id": "bad"}, {"id": "a", "url": "a"}, {"id": "v", "name": "screen.mp4", "url": "v"},
+        {"id": "b", "url": "b"},
+    ]
+    compactor = ContextCompactor(AppConfig(), model)
+    first = await compactor.prepare_turn_context(user_question="", current_attachments=attachments)
+    assert "不应复制" not in str(first.history_messages)
+    assert model.analyze_media.await_args_list[0].args[0] == ["a", "b"]
+    for _ in range(2):
+        ctx = await compactor.prepare_turn_context(user_question="", current_attachments=attachments)
+        assert [m.summary for m in ctx.media_summaries[1:]] == ["第一张", "录屏", "第二张"]
+    assert model.analyze_media.await_count == 4
+
+
+async def test_react_replay_trusts_gateway_ids_and_does_not_duplicate_a_write() -> None:
+    cfg = AppConfig()
+    go = AsyncMock()
+    go.CreateWorkOrder.return_value = business_tool_pb2.WorkOrderToolResponse(ok=True, status="CREATED")
+    model = AsyncMock()
+    bogus = ToolCallSpec("invalid", "create_work_order", "not a JSON object")
+    call = ToolCallSpec(
+        "stable", "create_work_order",
+        '{"scene_code":"bug.general","customer_id":"spoof","operation_id":"spoof","payload":{"ticket_title":"故障"}}',
+    )
+    model.stream_turn.side_effect = [
+        ChatTurnOutcome(True, tool_calls=[bogus, call, call]),
+        ChatTurnOutcome(True, text="已提交。"),
+    ] * 2
+    agent = AgentOrchestrator(cfg, model, IntentClassifier(cfg), ContextCompactor(cfg), AsyncMock(), GoToolsClient(stub=go))
+    request = ai_engine_pb2.AgentReplyRequest(
+        user_question="提个Bug工单", generation_id="gen", conversation_id="conversation",
+        customer_id="customer", session_id="session", user_message_id="msg",
+    )
+    for _ in range(2):
+        events: list[ai_engine_pb2.AgentReplyEvent] = []
+        await agent.run_stream(request, events.append)
+        traces = json.loads(events[-1].final.trace.agent_trace_json)
+        assert [t["status"] for t in traces if t["node"] == "react_act"] == ["INVALID_PARAM", "CREATED"]
+    assert go.CreateWorkOrder.await_count == 2
+    for invocation in go.CreateWorkOrder.await_args_list:
+        ctx = invocation.args[0].ctx
+        assert (ctx.agent_task_id, ctx.operation_id, ctx.step_no) == ("gen", "gen:1:stable", 1)
+        assert (ctx.customer_id, ctx.source_message_id, ctx.session_id) == ("customer", "msg", "session")
+
+
+async def test_rag_only_blocks_unadvertised_business_tools_at_dispatch() -> None:
+    cfg = AppConfig(agent_max_steps=1)
+    model, go, classifier = AsyncMock(), AsyncMock(), AsyncMock()
+    model.stream_turn.return_value = ChatTurnOutcome(True, tool_calls=[
+        ToolCallSpec("write", "create_work_order", '{"scene_code":"bug.general"}'),
+        ToolCallSpec("handoff", "suggest_human_handoff", '{"reason":"请求人工"}'),
+    ])
+    agent = AgentOrchestrator(cfg, model, classifier, ContextCompactor(cfg), AsyncMock(), go)
+    events: list[ai_engine_pb2.AgentReplyEvent] = []
+    await agent.run_stream(ai_engine_pb2.AgentReplyRequest(user_question="转人工", channel_mode="RAG_ONLY"), events.append)
+    classifier.classify.assert_not_awaited()
+    go.create_work_order.assert_not_awaited()
+    go.request_human_handoff.assert_not_awaited()
+    assert [t["function"]["name"] for t in model.stream_turn.await_args_list[0].kwargs["tools"]] == ["search_knowledge"]
+    assert events[-1].final.ai_reply_status == "NO_EVIDENCE"
+    traces = json.loads(events[-1].final.trace.agent_trace_json)
+    assert [t["status"] for t in traces if t["node"] == "react_act"] == ["FORBIDDEN", "FORBIDDEN"]
+
+
+@pytest.mark.parametrize("outage", [False, True])
+async def test_empty_search_and_timeout_cannot_reuse_unsupported_draft(outage: bool) -> None:
+    cfg = AppConfig(llm_thinking_enabled=False)
+    model, retriever = AsyncMock(), AsyncMock()
+    if outage:
+        retriever.search.side_effect = TimeoutError()
+    else:
+        retriever.search.return_value = RetrievalOutcome(hits=[])
+    model.stream_turn.side_effect = [
+        ChatTurnOutcome(True, tool_calls=[ToolCallSpec("s", "search_knowledge", '{"query":"导出限制"}')]),
+        ChatTurnOutcome(True, text="没有证据的说明"),
+    ]
+    agent = AgentOrchestrator(cfg, model, IntentClassifier(cfg), ContextCompactor(cfg), retriever, AsyncMock())
+    events: list[ai_engine_pb2.AgentReplyEvent] = []
+    await agent.run_stream(ai_engine_pb2.AgentReplyRequest(user_question="导出限制"), events.append)
+    assert "没有证据的说明" not in str(events)
+    if outage:
+        assert len(events) == 1 and events[0].fallback.error_code == "RETRIEVAL_ERROR"
+    else:
+        assert events[-1].final.ai_reply_status == "NO_EVIDENCE"
+
+
+async def test_parallel_search_results_numbered_by_plan_not_completion_time() -> None:
+    cfg = AppConfig(agent_max_steps=1)
+    model, retriever = AsyncMock(), AsyncMock()
+    second_finished = asyncio.Event()
+
+    async def search(query: str, **kwargs: Any) -> RetrievalOutcome:
+        if query == "A":
+            await second_finished.wait()
+        else:
+            second_finished.set()
+        return RetrievalOutcome(
+            hits=[RetrievedHit(f"doc:{query}", query, "", "", "依据", 0.9)], rewritten_queries=[query],
+            faq_bridged=query == "B", rerank_ms=11,
+        )
+
+    retriever.search.side_effect = search
+    model.stream_turn.side_effect = [
+        ChatTurnOutcome(True, tool_calls=[
+            ToolCallSpec("first", "search_knowledge", '{"query":"A"}'),
+            ToolCallSpec("second", "search_knowledge", '{"query":"B"}'),
+        ]),
+        ChatTurnOutcome(True, text="答复[资料2]和[资料1]，还有[资料1]"),
+    ]
+    agent = AgentOrchestrator(cfg, model, IntentClassifier(cfg), ContextCompactor(cfg), retriever, AsyncMock())
+    events: list[ai_engine_pb2.AgentReplyEvent] = []
+    await asyncio.wait_for(agent.run_stream(ai_engine_pb2.AgentReplyRequest(user_question="A和B"), events.append), 2)
+    result = events[-1].final
+    assert result.content == "答复和，还有"
+    assert [hit.doc_id for hit in result.sources] == ["doc:A", "doc:B"]
+    assert list(result.trace.rewritten_queries) == ["A", "B"]
+    assert result.trace.rerank_ms == 22 and result.trace.channel == "RAG_FAQ_BRIDGE"
+    assert "[资料1] 标题：A" in model.stream_turn.await_args.args[0][1]["content"]
+
+
+@pytest.mark.parametrize("stage", ["vision", "search", "delta"])
+async def test_cancellation_reaches_inflight_work_without_terminal_event(stage: str) -> None:
+    cfg = AppConfig()
+    model = AsyncMock(is_vision_configured=True, is_chat_configured=False)
+    retriever = AsyncMock()
+    entered = asyncio.Event()
+    started: list[str] = []
+    stopped: list[str] = []
+    events: list[ai_engine_pb2.AgentReplyEvent] = []
+
+    async def block(key: str) -> None:
+        started.append(key)
+        if len(started) == (2 if stage == "search" else 1):
+            entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(key)
+
+    async def search(query: str, **kwargs: Any) -> None:
+        await block(query)
+
+    async def vision(*args: Any, **kwargs: Any) -> None:
+        await block("vision")
+
+    async def emit(event: ai_engine_pb2.AgentReplyEvent) -> None:
+        events.append(event)
+        if stage == "delta":
+            await block("delta")
+
+    async def stream(*args: Any, **kwargs: Any) -> ChatTurnOutcome:
+        if stage == "delta":
+            await kwargs["on_piece"](ChatStreamPiece(cumulative_reasoning="思考", cumulative_text="答复[资料"))
+        return ChatTurnOutcome(True, tool_calls=[
+            ToolCallSpec("a", "search_knowledge", '{"query":"a"}'),
+            ToolCallSpec("b", "search_knowledge", '{"query":"b"}'),
+        ])
+
+    retriever.search.side_effect = search
+    model.analyze_media.side_effect = vision
+    model.stream_turn.side_effect = stream
+    agent = AgentOrchestrator(cfg, model, IntentClassifier(cfg), ContextCompactor(cfg, model), retriever, AsyncMock())
+    request = ai_engine_pb2.AgentReplyRequest(user_question="你好" if stage == "delta" else "飞书文档")
+    if stage == "vision":
+        request.current_attachments.add(attachment_id="pic", mime="image/png", signed_url="https://example.invalid/p")
+    task = asyncio.create_task(agent.run_stream(request, emit))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert sorted(started) == sorted(stopped)
+    if stage == "delta":
+        assert len(events) == 1 and events[0].delta.cumulative_text == "答复"
+        assert events[0].delta.cumulative_reasoning == "思考"
+    else:
+        assert events == []
+
+
+async def test_sticky_video_enters_bug_payload_and_uses_active_prompt() -> None:
+    cfg = AppConfig()
+    model, stub = AsyncMock(is_vision_configured=False), AsyncMock()
+    model.stream_turn.side_effect = [
+        ChatTurnOutcome(True, tool_calls=[ToolCallSpec(
+            "report", "create_work_order",
+            '{"scene_code":"bug.general","attachment_ids":["video"],"payload":{"problem_description":"闪退"}}',
+        )]),
+        ChatTurnOutcome(True, text="已提交。"),
+    ]
+    stub.CreateWorkOrder.return_value = business_tool_pb2.WorkOrderToolResponse(ok=True, status="CREATED")
+    agent = AgentOrchestrator(
+        cfg, model, IntentClassifier(cfg), ContextCompactor(cfg, model), AsyncMock(), GoToolsClient(stub=stub),
+    )
+    req = ai_engine_pb2.AgentReplyRequest(
+        agent_task_id="task", customer_id="c", user_question="",
+        history=[ai_engine_pb2.HistoryMessage(sender_type="CUSTOMER", content="我要报个 Bug，日历闪退")],
+        current_attachments=[ai_engine_pb2.AttachmentMeta(attachment_id="video", mime="video/mp4")],
+        system_prompts={"WORK_ORDER_BUG_SYSTEM": "通过 cs_work_order_create 反馈异常"},
+    )
+    events: list[ai_engine_pb2.AgentReplyEvent] = []
+    await agent.run_stream(req, events.append)
+    assert events[-1].final.trace.intent == "WORK_ORDER"
+    assert "通过 create_work_order 反馈异常" in model.stream_turn.await_args_list[0].args[0][0]["content"]
+    stub.CreateWorkOrder.assert_awaited_once()
+    command = stub.CreateWorkOrder.await_args.args[0]
+    assert command.ctx.operation_id == "task:1:report"
+    assert json.loads(command.payload_json)["original_video_list"] == ["video"]
+    assert not command.attachment_ids
+
+
+async def test_stream_throttle_hides_split_citation_links_and_emits_tail_once() -> None:
+    from app.agent import StreamDeltaFlusher
+
+    now = 0.0
+    sink = AsyncMock()
+    flusher = StreamDeltaFlusher(sink, clock=lambda: now)
+    await flusher.on_piece(ChatStreamPiece(cumulative_reasoning="核对中"))
+    await flusher.on_piece(ChatStreamPiece(cumulative_reasoning="核对中", cumulative_text="结论[资料1 "))
+    assert sink.await_count == 1
+    now = 0.21
+    await flusher.on_piece(ChatStreamPiece(cumulative_reasoning="已核对", cumulative_text="结论[资料1](https://exam"))
+    final = "结论[资料1](https://example.invalid/a)。"
+    await flusher.flush_tail(final, "已核对")
+    await flusher.flush_tail(final, "已核对")
+    deltas = [entry.args[0] for entry in sink.await_args_list]
+    assert [(d.chunk_seq, d.cumulative_text) for d in deltas] == [(1, ""), (2, "结论"), (3, "结论。")]
+    assert [d.cumulative_reasoning for d in deltas] == ["核对中", "已核对", "已核对"]
+
+
+async def test_concurrent_invocations_of_one_graph_isolate_evidence_and_deltas() -> None:
+    cfg = AppConfig(agent_max_steps=1)
+    model, retriever = AsyncMock(), AsyncMock()
+    barrier = asyncio.Barrier(2)
+
+    async def search(query: str, **kwargs: Any) -> RetrievalOutcome:
+        await barrier.wait()
+        return RetrievalOutcome(hits=[RetrievedHit(query, query, "", "", query, 0.8)])
+
+    async def stream(messages: list[dict[str, Any]], **kwargs: Any) -> ChatTurnOutcome:
+        if kwargs["tools"]:
+            query = messages[-1]["content"]
+            call = ToolCallSpec("same", "search_knowledge", json.dumps({"query": query}))
+            return ChatTurnOutcome(True, tool_calls=[call])
+        answer = messages[1]["content"].splitlines()[-1] + "[资料1]"
+        await kwargs["on_piece"](ChatStreamPiece(cumulative_text=answer))
+        return ChatTurnOutcome(True, text=answer)
+
+    retriever.search.side_effect = search
+    model.stream_turn.side_effect = stream
+    agent = AgentOrchestrator(cfg, model, IntentClassifier(cfg), ContextCompactor(cfg), retriever, AsyncMock())
+
+    async def run(key: str) -> None:
+        events: list[ai_engine_pb2.AgentReplyEvent] = []
+        await agent.run_stream(ai_engine_pb2.AgentReplyRequest(user_question=key, session_id=key), events.append)
+        assert [e.WhichOneof("payload") for e in events] == ["delta", "final"]
+        assert events[0].delta.chunk_seq == 1 and events[0].delta.cumulative_text == key
+        assert events[-1].final.content == key
+        assert list(events[-1].final.trace.used_source_ids) == [key]
+
+    await asyncio.wait_for(asyncio.gather(run("甲文档"), run("乙文档")), 2)
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_invoice_confirmation_precedes_go_write(confirmed: bool) -> None:
+    cfg = AppConfig()
+    model, go = AsyncMock(), AsyncMock()
+    go.CreateWorkOrder.return_value = business_tool_pb2.WorkOrderToolResponse(ok=True, status="CREATED")
+    model.stream_turn.side_effect = [
+        ChatTurnOutcome(True, tool_calls=[ToolCallSpec(
+            "invoice", "create_work_order",
+            json.dumps({"scene_code": "invoice.vat_special", "confirmed": confirmed}),
+        )]),
+        ChatTurnOutcome(True, text="已提交。" if confirmed else "请确认。"),
+    ]
+    agent = AgentOrchestrator(cfg, model, IntentClassifier(cfg), ContextCompactor(cfg), AsyncMock(), GoToolsClient(stub=go))
+    events: list[ai_engine_pb2.AgentReplyEvent] = []
+    await agent.run_stream(ai_engine_pb2.AgentReplyRequest(agent_task_id="i", user_question="申请增值税专用发票"), events.append)
+    traces = json.loads(events[-1].final.trace.agent_trace_json)
+    if confirmed:
+        go.CreateWorkOrder.assert_awaited_once()
+        assert go.CreateWorkOrder.await_args.args[0].ctx.operation_id == "i:1:invoice"
+    else:
+        go.CreateWorkOrder.assert_not_awaited()
+        assert any(t["status"] == "NEEDS_CONFIRMATION" for t in traces)

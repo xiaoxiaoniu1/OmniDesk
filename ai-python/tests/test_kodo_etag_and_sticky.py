@@ -137,3 +137,28 @@ def test_multimodal_work_order_sticky_routing() -> None:
         ),
     ]
     assert infer_sticky_work_order_sub_intent(completed_history) == ""
+
+
+@pytest.mark.parametrize("terminal", ["工单已提交", "已为您取消了发票工单", "工单已成功创建", "工单已撤回"])
+def test_completion_fences_off_visual_fallback_and_old_invoice(terminal: str) -> None:
+    history = [
+        {"sender_type": "USER", "content": "申请开票"},
+        {"sender_type": "ASSISTANT", "content": terminal},
+        {"sender_type": "CUSTOMER", "content": "[图片]；[视频]"},
+    ]
+    assert infer_sticky_work_order_sub_intent(history, [{"summary": "银行电子回单"}]) == ""
+    history.append({"sender_type": "USER", "content": "我要提个 Bug 工单"})
+    assert infer_sticky_work_order_sub_intent(history) == "WORK_ORDER_BUG"
+
+
+def test_sticky_respects_lookback_and_skips_media_and_system_noise() -> None:
+    history = [
+        {"sender_type": "CUSTOMER", "content": "对公转账后申请开票"},
+        {"sender_type": "AI", "content": "请补充截图"},
+        {"sender_type": "SYSTEM", "content": "Bug 工单"},
+        *[{"sender_type": "CUSTOMER", "content": "[视频]"} for _ in range(8)],
+    ]
+    assert infer_sticky_work_order_sub_intent(history, max_lookback_messages=2) == "WORK_ORDER_INVOICE"
+    history[1]["content"] = "收到"
+    assert infer_sticky_work_order_sub_intent(history, max_lookback_messages=1) == ""
+    assert infer_sticky_work_order_sub_intent([], [{"summary": "银行付款凭证"}]) == "WORK_ORDER_INVOICE"

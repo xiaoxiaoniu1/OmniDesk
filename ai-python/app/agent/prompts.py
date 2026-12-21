@@ -1,7 +1,12 @@
 """Factory system prompts and prompt resolution helpers."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.agent.state import TurnRuntime
+    from app.rag.retriever import RetrievedHit
 
 DEFAULT_PROMPTS: dict[str, str] = {
     "CONTEXT_SUMMARY": (
@@ -97,3 +102,90 @@ def resolve_prompt(system_prompts: Mapping[str, str] | None, key: str) -> str:
         if custom and custom.strip():
             return custom.strip()
     return DEFAULT_PROMPTS.get(key, "")
+
+
+def system_message(
+    prompts: Mapping[str, str] | None,
+    key: str,
+    *,
+    planning: bool = False,
+    media: bool = False,
+    sub_intent: str = "",
+) -> dict[str, str]:
+    """Assemble a fresh prompt without mutating the Go override or accumulated tool history."""
+    content = resolve_prompt(prompts, key)
+    if planning:
+        content += PLANNING_ONLY_SUFFIX
+    if media and MEDIA_HANDLING_SUFFIX not in content:
+        content += MEDIA_HANDLING_SUFFIX
+    if sub_intent in {"WORK_ORDER_INVOICE", "WORK_ORDER_BUG", "WORK_ORDER_QUERY"}:
+        domain_prompt = resolve_prompt(prompts, f"{sub_intent}_SYSTEM")
+        if domain_prompt:
+            # Some active Go prompts use the legacy names for these same tools.
+            for legacy, current in (
+                ("cs_work_order_create", "create_work_order"),
+                ("cs_work_order_cancel", "cancel_work_order"),
+                ("cs_work_order_status", "query_work_orders"),
+            ):
+                domain_prompt = domain_prompt.replace(legacy, current)
+            content += "\n" + domain_prompt
+    if sub_intent in {"WORK_ORDER_INVOICE", "WORK_ORDER_BUG"}:
+        domain = "发票" if sub_intent == "WORK_ORDER_INVOICE" else "Bug"
+        content += f"\n继续收集{domain}工单信息，沿用已确认字段。上传附件本身不代表确认提交。"
+    return {"role": "system", "content": content}
+
+
+def intent_messages(
+    prompts: Mapping[str, str] | None, question: str, recent: str,
+) -> list[dict[str, Any]]:
+    background = f"最近对话背景：\n{recent}\n" if recent else ""
+    return [
+        system_message(prompts, "INTENT_CLASSIFY"),
+        {"role": "user", "content": f"{background}当前用户输入：{question}"},
+    ]
+
+
+def summary_messages(
+    prompts: Mapping[str, str] | None, lines: str, allowed_ids: str, max_chars: int,
+) -> list[dict[str, Any]]:
+    system = system_message(prompts, "CONTEXT_SUMMARY")
+    system["content"] += f"\n优先保留工单场景、已收集字段、最新状态及待补材料。摘要正文最多 {max_chars} 个字符。"
+    return [system, {"role": "user", "content": f"【新增待压缩消息】\n{lines}\n【允许引用的消息ID】\n{allowed_ids}"}]
+
+
+def vision_prompt(prompts: Mapping[str, str] | None, count: int) -> str:
+    prompt = resolve_prompt(prompts, "MEDIA_SUMMARY_EXTRACT")
+    if count > 1:
+        prompt += f"\n本次按顺序提供 {count} 张图片，请严格输出长度为 {count} 的 JSON 数组。"
+    return prompt
+
+
+def numbered_evidence(numbered: Iterable[tuple[int, RetrievedHit]], header: str) -> str:
+    lines = [header]
+    for num, hit in numbered:
+        product = f"（产品：{hit.product}）" if hit.product else ""
+        lines.append(f"[资料{num}] 标题：{hit.title}{product}\n{hit.snippet}")
+    return "\n\n".join(lines)
+
+
+def final_messages(turn: TurnRuntime, forced: bool) -> list[dict[str, Any]]:
+    evidence = turn.evidence.hits
+    rag = bool(evidence and not turn.work_orders)
+    messages: list[dict[str, Any]] = [
+        system_message(turn.prompts, "RAG_REPLY" if rag else "TEXT_REPLY", media=bool(turn.context.media_summaries))
+    ]
+    if evidence:
+        reference = numbered_evidence(enumerate(evidence, 1), "以下为本轮最终确认的参考资料：")
+        messages.append({"role": "user", "content": reference})
+    if turn.inspections:
+        details = "[按需核查的原图/视频局部细节（仅客观画面事实）]\n" + "\n".join(turn.inspections)
+        messages.append({"role": "user", "content": details})
+    messages.extend(turn.context.history_messages)
+    if turn.work_orders or forced:
+        blocks = []
+        if turn.work_orders:
+            blocks.append("[本轮真实工单工具执行结果（严禁编造工单号或假装未执行成功的操作已完成）]")
+            blocks.extend(f"- {observation}" for observation in turn.work_orders)
+        blocks.append("请仅基于上方已确认的对话、画面信息与真实工具执行结果给出简洁、诚实的最终答复。")
+        messages.append({"role": "user", "content": "\n".join(blocks)})
+    return messages

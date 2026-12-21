@@ -2,29 +2,33 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 import contextvars
-from dataclasses import dataclass, field
 import hashlib
 import importlib.metadata
 import json
 import logging
 import math
-import os
-from pathlib import Path
 import time
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import httpx
+from pydantic import BaseModel
 
 from app import proto_gen as _proto_gen  # noqa: F401
 from app.config import AppConfig
 from omnidesk.ai.v1 import ai_engine_pb2
 
-os.environ.setdefault("RAGAS_DO_NOT_TRACK", "true")
+if TYPE_CHECKING:
+    from ragas.cache import DiskCacheBackend
 
 logger = logging.getLogger("omnidesk.eval.ragas")
 
+# Default names are persisted by Go. Explicit requests also support the native
+# answer names. FactualCorrectness and AnswerCorrectness use different formulas.
 ALL_METRICS: tuple[str, ...] = (
     "faithfulness",
     "response_relevancy",
@@ -32,8 +36,9 @@ ALL_METRICS: tuple[str, ...] = (
     "context_recall",
     "factual_correctness",
 )
+_SUPPORTED = frozenset(ALL_METRICS) | {"answer_relevancy", "answer_correctness"}
 REFERENCE_METRICS: frozenset[str] = frozenset(
-    {"context_precision", "context_recall", "factual_correctness"}
+    {"context_precision", "context_recall", "factual_correctness", "answer_correctness"}
 )
 CONTEXT_METRICS: frozenset[str] = frozenset(
     {"faithfulness", "context_precision", "context_recall"}
@@ -82,7 +87,7 @@ def resolve_ragas_version() -> str:
     try:
         return importlib.metadata.version("ragas")
     except importlib.metadata.PackageNotFoundError:
-        return "0.4.4"
+        return "unavailable"
 
 
 def judge_settings_from_config(config: AppConfig) -> dict[str, Any]:
@@ -119,11 +124,9 @@ def judge_signature(
         "embedding_model": settings["embedding_model"],
         "factual_correctness": {"mode": "f1", "atomicity": "low", "coverage": "high"},
     }
+    payload["fingerprint"] = fingerprint(payload)
     if metrics is not None:
         payload["metrics"] = list(metrics)
-    payload["fingerprint"] = fingerprint(
-        {k: v for k, v in payload.items() if k not in ("metrics", "fingerprint")}
-    )
     return payload
 
 
@@ -155,12 +158,22 @@ class BgeM3HttpEmbeddings:
         self.url = url
         self.model = model
         self.timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+
+    def _payload(self, texts: list[str]) -> dict[str, object]:
+        return {"model": self.model, "input": texts, "return_dense": True, "return_sparse": False}
 
     @staticmethod
-    def _extract_vectors(payload: dict[str, Any]) -> list[list[float]]:
-        items = payload.get("data") or []
+    def _vectors(response: httpx.Response, count: int) -> list[list[float]]:
+        response.raise_for_status()
+        items = response.json()["data"]
         ordered = sorted(items, key=lambda item: item.get("index", 0))
-        return [list(item["embedding"]) for item in ordered]
+        if len(ordered) != count or any(item.get("index", i) != i for i, item in enumerate(ordered)):
+            raise ValueError("Embedding response does not match input order")
+        vectors = [[float(value) for value in item["embedding"]] for item in ordered]
+        if any(not v or len(v) != len(vectors[0]) or not all(map(math.isfinite, v)) for v in vectors):
+            raise ValueError("Invalid embedding vector")
+        return vectors
 
     def embed_query(self, text: str) -> list[float]:
         return self.embed_documents([text])[0]
@@ -168,28 +181,21 @@ class BgeM3HttpEmbeddings:
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
-                self.url,
-                json={"model": self.model, "input": texts, "return_dense": True, "return_sparse": False},
-            )
-            resp.raise_for_status()
-            return self._extract_vectors(resp.json())
+        response = httpx.post(self.url, json=self._payload(texts), timeout=self.timeout)
+        return self._vectors(response, len(texts))
 
     async def aembed_query(self, text: str) -> list[float]:
-        vectors = await self.aembed_documents([text])
-        return vectors[0]
+        return (await self.aembed_documents([text]))[0]
 
     async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                self.url,
-                json={"model": self.model, "input": texts, "return_dense": True, "return_sparse": False},
-            )
-            resp.raise_for_status()
-            return self._extract_vectors(resp.json())
+        if self._client is None:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(self.url, json=self._payload(texts))
+        else:
+            response = await self._client.post(self.url, json=self._payload(texts), timeout=self.timeout)
+        return self._vectors(response, len(texts))
 
     def embed_text(self, text: str, **kwargs: Any) -> list[float]:
         return self.embed_query(text)
@@ -205,102 +211,162 @@ class BgeM3HttpEmbeddings:
 
 
 def build_ragas_embeddings(url: str, model: str, timeout: float = 15.0, cache: Any = None) -> Any:
-    """Build a RAGAS 0.4.x `BaseRagasEmbedding`-compatible BGE-M3 HTTP embedding instance."""
-    try:
-        from ragas.embeddings.base import BaseRagasEmbedding
+    """Use the native 0.4.4 embedding interface, including its optional cache."""
+    from ragas.embeddings.base import BaseRagasEmbedding
 
-        class RagasBgeM3Embeddings(BgeM3HttpEmbeddings, BaseRagasEmbedding):
-            def __init__(self, url: str, model: str, timeout: float = 15.0, cache: Any = None) -> None:
-                BgeM3HttpEmbeddings.__init__(self, url=url, model=model, timeout=timeout)
-                BaseRagasEmbedding.__init__(self, cache=cache)
+    class RagasBgeM3Embeddings(BgeM3HttpEmbeddings, BaseRagasEmbedding):
+        def __init__(self) -> None:
+            BgeM3HttpEmbeddings.__init__(self, url, model, timeout)
+            BaseRagasEmbedding.__init__(self, cache=cache)
 
-        return RagasBgeM3Embeddings(url=url, model=model, timeout=timeout, cache=cache)
-    except Exception:
-        return BgeM3HttpEmbeddings(url=url, model=model, timeout=timeout)
+    return RagasBgeM3Embeddings()
+
+
+_Output = TypeVar("_Output", bound=BaseModel)
 
 
 def build_scorers(llm: Any, embeddings: Any, requested_metrics: Sequence[str]) -> dict[str, Any]:
-    """Assemble RAGAS 0.4.4 collection metrics with white-box audit hooks for Faithfulness & FactualCorrectness."""
+    """Capture structured judge outputs without overriding native scoring algorithms."""
+    from ragas.llms.base import InstructorBaseRagasLLM
     from ragas.metrics.collections import (
-        AnswerRelevancy,
-        ContextPrecision,
-        ContextRecall,
-        FactualCorrectness,
-        Faithfulness,
+        AnswerCorrectness, AnswerRelevancy, ContextPrecision, ContextRecall, FactualCorrectness, Faithfulness,
     )
+    from ragas.metrics.collections.answer_correctness.util import ClassificationWithReason
+    from ragas.metrics.collections.answer_relevancy.util import AnswerRelevanceOutput
+    from ragas.metrics.collections.context_precision.util import ContextPrecisionOutput
+    from ragas.metrics.collections.context_recall.util import ContextRecallOutput
+    from ragas.metrics.collections.factual_correctness.util import NLIStatementOutput as Verification
+    from ragas.metrics.collections.faithfulness.util import NLIStatementOutput, StatementGeneratorOutput
 
-    class AuditedFaithfulness(Faithfulness):
-        async def _create_statements(self, question: str, response: str):
-            statements = await super()._create_statements(question, response)
+    class AuditedJudge(InstructorBaseRagasLLM):
+        def generate(self, prompt: str, response_model: type[_Output]) -> _Output:
+            return llm.generate(prompt, response_model)
+
+        async def agenerate(self, prompt: str, response_model: type[_Output]) -> _Output:
+            result: _Output = await llm.agenerate(prompt, response_model)
             audit = METRIC_AUDIT.get()
-            if audit is not None:
-                audit["statements"] = statements
-            return statements
+            if audit is None:
+                return result
+            data = result.model_dump(mode="json")
+            if response_model is StatementGeneratorOutput:
+                audit["statements"] = data["statements"]
+            elif response_model is NLIStatementOutput:
+                audit["verdicts"] = data
+            elif response_model is Verification:
+                audit.setdefault("verifications", []).append(data)
+            elif response_model is AnswerRelevanceOutput:
+                audit.setdefault("questions", []).append(data)
+            elif response_model is ContextPrecisionOutput:
+                audit.setdefault("verdicts", []).append(data)
+            elif response_model is ContextRecallOutput:
+                audit["classifications"] = data["classifications"]
+            elif response_model is ClassificationWithReason:
+                audit["classification"] = data
+            return result
 
-        async def _create_verdicts(self, statements, context):
-            verdicts = await super()._create_verdicts(statements, context)
-            audit = METRIC_AUDIT.get()
-            if audit is not None:
-                audit["verdicts"] = verdicts.model_dump()
-            return verdicts
-
-    class AuditedCorrectness(FactualCorrectness):
-        async def _verify_claims(self, claims, reference):
-            verdicts = await super()._verify_claims(claims, reference)
-            audit = METRIC_AUDIT.get()
-            if audit is not None:
-                audit.setdefault("verifications", []).append(verdicts.model_dump())
-            return verdicts
-
-    scorers: dict[str, Any] = {}
-    for metric in requested_metrics:
-        if metric == "faithfulness":
-            scorers[metric] = AuditedFaithfulness(llm=llm)
-        elif metric == "response_relevancy":
-            scorers[metric] = AnswerRelevancy(llm=llm, embeddings=embeddings)
-        elif metric == "context_precision":
-            scorers[metric] = ContextPrecision(llm=llm)
-        elif metric == "context_recall":
-            scorers[metric] = ContextRecall(llm=llm)
-        elif metric == "factual_correctness":
-            scorers[metric] = AuditedCorrectness(llm=llm, mode="f1", atomicity="low", coverage="high")
-    return scorers
+    judge = AuditedJudge()
+    factories = {
+        "faithfulness": lambda: Faithfulness(llm=judge),
+        "response_relevancy": lambda: AnswerRelevancy(llm=judge, embeddings=embeddings),
+        "context_precision": lambda: ContextPrecision(llm=judge),
+        "context_recall": lambda: ContextRecall(llm=judge),
+        "factual_correctness": lambda: FactualCorrectness(llm=judge, mode="f1", atomicity="low", coverage="high"),
+        "answer_correctness": lambda: AnswerCorrectness(llm=judge, embeddings=embeddings),
+    }
+    factories["answer_relevancy"] = factories["response_relevancy"]
+    return {name: factories[name]() for name in requested_metrics if name in factories}
 
 
 def metric_arguments(metric_name: str, sample: EvalSampleData) -> dict[str, Any] | None:
-    """Assemble metric input kwargs or return None if preconditions (reference / retrieved_contexts) are missing."""
-    clean_contexts = [ctx for ctx in sample.retrieved_contexts if isinstance(ctx, str) and ctx.strip()]
-    has_ref = bool(sample.reference and sample.reference.strip())
-    is_faq_direct = sample.actual_channel == "FAQ_DIRECT" or sample.status == "FAQ"
-
-    if metric_name in REFERENCE_METRICS and not has_ref:
+    """Skip inapplicable dimensions instead of inventing a zero score."""
+    reference = sample.reference.strip()
+    if metric_name in REFERENCE_METRICS and not reference:
         return None
-    if metric_name in CONTEXT_METRICS and (not clean_contexts or is_faq_direct):
-        return None
-
-    if metric_name == "faithfulness":
-        return {
-            "user_input": sample.user_input,
-            "response": sample.response,
-            "retrieved_contexts": clean_contexts,
-        }
-    if metric_name == "response_relevancy":
-        return {
-            "user_input": sample.user_input,
-            "response": sample.response,
-        }
-    if metric_name in ("context_precision", "context_recall"):
-        return {
-            "user_input": sample.user_input,
-            "retrieved_contexts": clean_contexts,
-            "reference": sample.reference.strip(),
-        }
+    inputs = {"user_input": sample.user_input, "response": sample.response}
+    if metric_name in {"response_relevancy", "answer_relevancy"}:
+        return inputs
+    if metric_name == "answer_correctness":
+        return {**inputs, "reference": reference}
     if metric_name == "factual_correctness":
-        return {
-            "response": sample.response,
-            "reference": sample.reference.strip(),
-        }
-    return None
+        return {"response": sample.response, "reference": reference}
+
+    if metric_name not in CONTEXT_METRICS:
+        return None
+    if sample.status.strip().upper() == "FAQ" or sample.actual_channel.strip().upper() == "FAQ_DIRECT":
+        return None
+    contexts = [ctx for ctx in sample.retrieved_contexts if isinstance(ctx, str) and ctx.strip()]
+    if not contexts:
+        return None
+    if metric_name == "faithfulness":
+        return {**inputs, "retrieved_contexts": contexts}
+    return {"user_input": sample.user_input, "retrieved_contexts": contexts, "reference": reference}
+
+
+class _Scorer(Protocol):
+    def ascore(self, **kwargs: Any) -> Awaitable[object]: ...
+
+
+def _review(sample: EvalSampleData) -> str:
+    status = (sample.status or "GENERATED").strip().upper()
+    if status in {"RETRIEVAL_ERROR", "MODEL_TIMEOUT", "MODEL_ERROR", "FALLBACK"}:
+        return "GENERATION_FAILURE"
+    if (sample.expected_behavior or "ANSWER").strip().upper() != "ANSWER" or status == "NO_EVIDENCE":
+        return "MANUAL"
+    if status not in {"GENERATED", "FAQ"} or not sample.response.strip():
+        return "GENERATION_FAILURE"
+    return "PENDING"
+
+
+async def _score_metric(
+    scorer: _Scorer, args: dict[str, Any], audit: dict[str, Any], timeout: float,
+) -> float:
+    token = METRIC_AUDIT.set(audit)
+    try:
+        async with asyncio.timeout(timeout):
+            raw = await scorer.ascore(**args)
+        value = float(getattr(raw, "value", raw))
+        if not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError("Metric outside [0, 1]")
+        return round(value, 6)
+    finally:
+        METRIC_AUDIT.reset(token)
+
+
+async def _score_one(
+    sample: EvalSampleData, out: SampleEvalOutcome, scorers: Mapping[str, _Scorer], timeout: float,
+) -> None:
+    out.review = _review(sample)
+    if out.review != "PENDING":
+        out.null_metrics.extend(scorers)
+        return
+
+    for name, scorer in scorers.items():
+        args = metric_arguments(name, sample)
+        if args is None:
+            out.null_metrics.append(name)
+            continue
+        audit: dict[str, Any] = {}
+        start = time.monotonic()
+        # Only the external scorer and score conversion are isolated. Never
+        # translate cancellation, shutdown or interrupts into an absent score.
+        (result,) = await asyncio.gather(_score_metric(scorer, args, audit, timeout), return_exceptions=True)
+        out.metric_seconds[name] = round(time.monotonic() - start, 3)
+        if isinstance(result, Exception):
+            out.null_metrics.append(name)
+            out.errors[name] = type(result).__name__
+            logger.warning("RAGAS metric failed", extra={"metric": name, "error_type": type(result).__name__})
+        elif isinstance(result, BaseException):
+            raise result
+        else:
+            out.scores[name] = result
+        if audit:
+            # A malformed diagnostic must not make the complete protobuf response unserializable.
+            try:
+                json.dumps(audit, allow_nan=False)
+            except (ValueError, TypeError, RecursionError):
+                out.metric_details[name] = {"audit_error": "InvalidAudit"}
+            else:
+                out.metric_details[name] = audit
 
 
 async def score_samples_with_scorers(
@@ -310,69 +376,41 @@ async def score_samples_with_scorers(
     timeout_seconds: float = 120.0,
     concurrency: int = 2,
 ) -> list[SampleEvalOutcome]:
-    """Score a batch of samples concurrently, isolating per-metric errors without leaking secrets or raw text."""
-    eff_concurrency = max(1, min(8, int(concurrency or 2)))
-    eff_timeout = max(1.0, float(timeout_seconds or 120.0))
-    semaphore = asyncio.Semaphore(eff_concurrency)
-    metric_names = list(scorers.keys())
+    """Bound active samples and allocated tasks. Each worker scores a sample's metrics in order."""
+    if not math.isfinite(timeout_seconds):
+        raise ValueError("Invalid score timeout")
+    timeout = timeout_seconds if timeout_seconds > 0 else 120.0
+    workers = min(len(samples), 8, max(1, int(concurrency or 2)))
+    outcomes = [SampleEvalOutcome(id=sample.id) for sample in samples]
+    pending = zip(samples, outcomes, strict=True)
 
-    async def score_one(sample: EvalSampleData) -> SampleEvalOutcome:
-        outcome = SampleEvalOutcome(id=sample.id)
-        eff_behavior = (sample.expected_behavior or "ANSWER").strip().upper()
-        eff_status = (sample.status or "GENERATED").strip().upper()
+    async def worker() -> None:
+        for sample, outcome in pending:
+            await _score_one(sample, outcome, scorers, timeout)
 
-        if eff_status in {"RETRIEVAL_ERROR", "MODEL_TIMEOUT", "MODEL_ERROR", "FALLBACK"}:
-            outcome.review = "GENERATION_FAILURE"
-            outcome.null_metrics = list(metric_names)
-            return outcome
-        if eff_behavior != "ANSWER" or eff_status == "NO_EVIDENCE":
-            outcome.review = "MANUAL"
-            outcome.null_metrics = list(metric_names)
-            return outcome
-        if eff_status not in {"GENERATED", "FAQ"} or not sample.response.strip():
-            outcome.review = "GENERATION_FAILURE"
-            outcome.null_metrics = list(metric_names)
-            return outcome
+    tasks = [asyncio.create_task(worker()) for _ in range(workers)]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return outcomes
 
-        async with semaphore:
-            for name, scorer in scorers.items():
-                args = metric_arguments(name, sample)
-                if args is None:
-                    outcome.null_metrics.append(name)
-                    continue
-                started = time.monotonic()
-                audit: dict[str, Any] = {}
-                token = METRIC_AUDIT.set(audit)
-                try:
-                    raw = await asyncio.wait_for(scorer.ascore(**args), eff_timeout)
-                    val = float(getattr(raw, "value", raw))
-                    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
-                        raise ValueError("invalid metric range")
-                    outcome.scores[name] = round(val, 6)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    outcome.null_metrics.append(name)
-                    outcome.errors[name] = type(exc).__name__
-                    logger.warning(
-                        "RAGAS metric scoring error sampleId=%s metric=%s errorType=%s",
-                        sample.id,
-                        name,
-                        type(exc).__name__,
-                    )
-                finally:
-                    METRIC_AUDIT.reset(token)
-                    if audit:
-                        outcome.metric_details[name] = audit
-                outcome.metric_seconds[name] = round(time.monotonic() - started, 3)
 
-        return outcome
-
-    return list(await asyncio.gather(*(score_one(s) for s in samples)))
+def _serialize(outcome: SampleEvalOutcome) -> ai_engine_pb2.EvalSampleScore:
+    details = dict(outcome.metric_details)
+    if outcome.metric_seconds:
+        details["_metric_seconds"] = outcome.metric_seconds
+    return ai_engine_pb2.EvalSampleScore(
+        id=outcome.id, scores=outcome.scores, null_metrics=outcome.null_metrics,
+        errors=outcome.errors, review=outcome.review, metric_details_json=json.dumps(details, allow_nan=False),
+    )
 
 
 class RagasRunner:
-    """Stateful RAGAS 0.4.4 evaluation runner managing disk caches and gRPC request/response conversion."""
+    """One cache per judge fingerprint, one set of HTTP pools per batch."""
 
     def __init__(
         self,
@@ -383,8 +421,9 @@ class RagasRunner:
     ) -> None:
         self.config = config
         self.settings = settings_override or judge_settings_from_config(config)
-        self._scorers_factory = scorers_factory
-        self._caches: dict[str, Any] = {}
+        self._scorers_factory: Callable[[list[str]], Mapping[str, _Scorer]] | None = scorers_factory
+        self._caches: dict[str, DiskCacheBackend] = {}
+        self._cache_lock = asyncio.Lock()
 
     @property
     def judge_fingerprint(self) -> str:
@@ -395,41 +434,60 @@ class RagasRunner:
         key = str(self.settings.get("api_key") or "").strip()
         return bool(key) and not key.startswith("${")
 
-    def _get_cache(self, fp_key: str) -> Any:
-        cached = self._caches.get(fp_key)
-        if cached is not None:
-            return cached
-        from ragas.cache import DiskCacheBackend
+    def _get_cache(self, fp_key: str) -> DiskCacheBackend:
+        if fp_key not in self._caches:
+            from ragas.cache import DiskCacheBackend
 
-        cache_path = Path(self.settings["cache_dir"]) / fp_key
-        cache_path.mkdir(parents=True, exist_ok=True)
-        backend = DiskCacheBackend(str(cache_path))
-        self._caches[fp_key] = backend
-        return backend
+            cache_path = Path(self.settings["cache_dir"]) / fp_key
+            cache_path.mkdir(parents=True, exist_ok=True)
+            self._caches[fp_key] = DiskCacheBackend(str(cache_path))
+        return self._caches[fp_key]
 
     @staticmethod
     def _coerce_sample(raw: ai_engine_pb2.EvalSampleInput | dict[str, Any]) -> EvalSampleData:
-        if isinstance(raw, dict):
-            return EvalSampleData(
-                id=str(raw.get("id") or ""),
-                user_input=str(raw.get("user_input") or ""),
-                response=str(raw.get("response") or ""),
-                retrieved_contexts=list(raw.get("retrieved_contexts") or []),
-                reference=str(raw.get("reference") or ""),
-                expected_behavior=str(raw.get("expected_behavior") or "ANSWER"),
-                status=str(raw.get("status") or "GENERATED"),
-                actual_channel=str(raw.get("actual_channel") or "RAG_DOC"),
-            )
+        data = raw if isinstance(raw, dict) else {field.name: value for field, value in raw.ListFields()}
         return EvalSampleData(
-            id=raw.id,
-            user_input=raw.user_input,
-            response=raw.response,
-            retrieved_contexts=list(raw.retrieved_contexts),
-            reference=raw.reference,
-            expected_behavior=raw.expected_behavior or "ANSWER",
-            status=raw.status or "GENERATED",
-            actual_channel=raw.actual_channel or "RAG_DOC",
+            id=str(data.get("id") or ""),
+            user_input=str(data.get("user_input") or ""),
+            response=str(data.get("response") or ""),
+            retrieved_contexts=list(data.get("retrieved_contexts") or ()),
+            reference=str(data.get("reference") or ""),
+            expected_behavior=str(data.get("expected_behavior") or "ANSWER"),
+            status=str(data.get("status") or "GENERATED"),
+            actual_channel=str(data.get("actual_channel") or "RAG_DOC"),
         )
+
+    @asynccontextmanager
+    async def _scorers(
+        self, requested: list[str], override: dict[str, Any] | None, fp_key: str,
+    ) -> AsyncIterator[dict[str, _Scorer]]:
+        provided: Mapping[str, _Scorer] | None = override
+        if provided is None and self._scorers_factory is not None:
+            provided = self._scorers_factory(requested)
+        if provided is not None:
+            yield {key: provided[key] for key in requested if key in provided}
+            return
+        if not self.is_judge_configured:
+            raise RuntimeError("RAGAS_JUDGE_API_KEY is not configured")
+        async with self._cache_lock:
+            cache = self._caches.get(fp_key)
+            if cache is None:
+                cache = await asyncio.to_thread(self._get_cache, fp_key)
+
+        import instructor
+        from openai import AsyncOpenAI
+        from ragas.llms import llm_factory
+
+        settings = self.settings
+        mode = instructor.Mode.JSON if settings["mode"] == "json" else instructor.Mode.MD_JSON
+        async with (
+            AsyncOpenAI(api_key=settings["api_key"], base_url=settings["base_url"], timeout=60.0, max_retries=1) as client,
+            httpx.AsyncClient() as http,
+        ):
+            llm = llm_factory(settings["model"], client=client, **judge_llm_kwargs(settings, mode, cache))
+            embeddings: BgeM3HttpEmbeddings = build_ragas_embeddings(settings["embedding_url"], settings["embedding_model"])
+            embeddings._client = http
+            yield build_scorers(llm, embeddings, requested)
 
     async def score_batch(
         self,
@@ -437,80 +495,18 @@ class RagasRunner:
         *,
         scorers_override: dict[str, Any] | None = None,
     ) -> ai_engine_pb2.ScoreRagBatchResponse:
-        raw_metrics = list(request.metrics) if request.metrics else list(ALL_METRICS)
-        requested = [m for m in raw_metrics if m in ALL_METRICS]
+        names = request.metrics or ALL_METRICS
+        requested = list(dict.fromkeys(name for name in names if name in _SUPPORTED))
         if not requested:
             raise ValueError("At least one supported RAGAS metric must be selected")
-
-        samples = [self._coerce_sample(s) for s in request.samples]
-        sig = judge_signature(self.settings, requested)
-        timeout_sec = request.timeout_seconds if request.timeout_seconds > 0 else 120.0
-        concurrency = request.concurrency if request.concurrency > 0 else 2
-
-        if scorers_override is not None:
-            active_scorers = {m: scorers_override[m] for m in requested if m in scorers_override}
+        signature = judge_signature(self.settings, requested)
+        samples = [self._coerce_sample(item) for item in request.samples]
+        async with self._scorers(requested, scorers_override, signature["fingerprint"]) as scorers:
             outcomes = await score_samples_with_scorers(
-                samples,
-                active_scorers,
-                timeout_seconds=timeout_sec,
-                concurrency=concurrency,
+                samples, scorers, timeout_seconds=request.timeout_seconds,
+                concurrency=request.concurrency if request.concurrency > 0 else 2,
             )
-        elif self._scorers_factory is not None:
-            active_scorers = self._scorers_factory(requested)
-            outcomes = await score_samples_with_scorers(
-                samples,
-                active_scorers,
-                timeout_seconds=timeout_sec,
-                concurrency=concurrency,
-            )
-        else:
-            if not self.is_judge_configured:
-                raise RuntimeError("RAGAS_JUDGE_API_KEY is not configured")
-            import instructor
-            from openai import AsyncOpenAI
-            from ragas.llms import llm_factory
-
-            cache = self._get_cache(sig["fingerprint"])
-            mode = instructor.Mode.JSON if self.settings["mode"] == "json" else instructor.Mode.MD_JSON
-            llm_kwargs = judge_llm_kwargs(self.settings, mode, cache)
-            embeddings = build_ragas_embeddings(
-                url=self.settings["embedding_url"],
-                model=self.settings["embedding_model"],
-            )
-
-            async with AsyncOpenAI(
-                api_key=self.settings["api_key"],
-                base_url=self.settings["base_url"],
-                timeout=60.0,
-                max_retries=1,
-            ) as client:
-                llm = llm_factory(self.settings["model"], client=client, **llm_kwargs)
-                scorers = build_scorers(llm, embeddings, requested)
-                outcomes = await score_samples_with_scorers(
-                    samples,
-                    scorers,
-                    timeout_seconds=timeout_sec,
-                    concurrency=concurrency,
-                )
-
-        pb_results: list[ai_engine_pb2.EvalSampleScore] = []
-        for out in outcomes:
-            details_payload: dict[str, Any] = dict(out.metric_details)
-            if out.metric_seconds:
-                details_payload["_metric_seconds"] = out.metric_seconds
-            pb_results.append(
-                ai_engine_pb2.EvalSampleScore(
-                    id=out.id,
-                    scores=out.scores,
-                    null_metrics=out.null_metrics,
-                    errors=out.errors,
-                    metric_details_json=json.dumps(details_payload, ensure_ascii=False),
-                    review=out.review,
-                )
-            )
-
         return ai_engine_pb2.ScoreRagBatchResponse(
-            judge_config_json=json.dumps(sig, ensure_ascii=False),
-            judge_fingerprint=sig["fingerprint"],
-            results=pb_results,
+            judge_config_json=json.dumps(signature, ensure_ascii=False), judge_fingerprint=signature["fingerprint"],
+            results=[_serialize(outcome) for outcome in outcomes],
         )
