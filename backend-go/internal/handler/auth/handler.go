@@ -2,6 +2,7 @@ package auth
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/middleware"
@@ -65,12 +66,24 @@ type customerAccessTokenResponse struct {
 
 // Handler 负责管理端与客户端登录、刷新、登出及当前用户查询 HTTP 入口。
 type Handler struct {
-	svc *authsvc.Service
+	svc             *authsvc.Service
+	admin, customer sessionCookie
 }
 
 // NewHandler 创建认证 HTTP 处理器。
 func NewHandler(svc *authsvc.Service) *Handler {
-	return &Handler{svc: svc}
+	cfg := svc.Config()
+	return &Handler{
+		svc: svc,
+		admin: sessionCookie{
+			name: cfg.Admin.SessionCookieName, secure: cfg.Admin.SessionCookieSecure,
+			path: adminCookiePath, legacyPath: adminLegacyCookiePath,
+		},
+		customer: sessionCookie{
+			name: cfg.Customer.SessionCookieName, secure: cfg.Customer.SessionCookieSecure,
+			path: customerCookiePath, legacyPath: customerLegacyCookiePath,
+		},
+	}
 }
 
 // RegisterRoutes 注册管理端与客户端全部认证路由。
@@ -89,8 +102,7 @@ func (h *Handler) RegisterRoutes(r gin.IRouter) {
 // SendCaptcha 处理 POST /api/login/captcha。
 func (h *Handler) SendCaptcha(c *gin.Context) {
 	var req emailCodeRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bindJSON(c, &req) {
 		return
 	}
 	if err := h.svc.SendAdminCode(c.Request.Context(), req.Email); err != nil {
@@ -103,8 +115,7 @@ func (h *Handler) SendCaptcha(c *gin.Context) {
 // AdminLogin 处理 POST /api/login/account。
 func (h *Handler) AdminLogin(c *gin.Context) {
 	var req adminLoginRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bindJSON(c, &req) {
 		return
 	}
 	res, err := h.svc.AdminLogin(c.Request.Context(), req.Email, req.Captcha, req.Type)
@@ -112,7 +123,7 @@ func (h *Handler) AdminLogin(c *gin.Context) {
 		response.Fail(c, err)
 		return
 	}
-	h.writeAdminCookie(c, res.SessionToken, int(res.SessionTTL.Seconds()))
+	h.admin.write(c, res.SessionToken, res.SessionTTL)
 	response.OK(c, adminLoginResponse{
 		Type:             res.Type,
 		CurrentAuthority: res.Access,
@@ -122,7 +133,7 @@ func (h *Handler) AdminLogin(c *gin.Context) {
 
 // AdminRefresh 处理 POST /api/login/refresh。
 func (h *Handler) AdminRefresh(c *gin.Context) {
-	sessionToken := h.readCookie(c, h.svc.Config().Admin.SessionCookieName)
+	sessionToken := h.admin.read(c)
 	accessToken := h.svc.RefreshAdminAccessToken(c.Request.Context(), sessionToken)
 	if accessToken == "" {
 		response.Fail(c, errcode.Unauthorized("未登录或登录已过期"))
@@ -135,10 +146,10 @@ func (h *Handler) AdminRefresh(c *gin.Context) {
 
 // AdminLogout 处理 POST /api/login/outLogin。
 func (h *Handler) AdminLogout(c *gin.Context) {
-	sessionToken := h.readCookie(c, h.svc.Config().Admin.SessionCookieName)
+	sessionToken := h.admin.read(c)
 	bearer := middleware.ExtractBearerToken(c)
 	h.svc.AdminLogout(c.Request.Context(), sessionToken, bearer)
-	h.clearAdminCookie(c)
+	h.admin.clear(c)
 	response.OK(c, nil)
 }
 
@@ -161,8 +172,7 @@ func (h *Handler) CurrentUser(c *gin.Context) {
 // CustomerLogin 处理 POST /api/client/login/account。
 func (h *Handler) CustomerLogin(c *gin.Context) {
 	var req customerLoginRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bindJSON(c, &req) {
 		return
 	}
 	res, err := h.svc.CustomerLogin(c.Request.Context(), req.Username, req.Password)
@@ -170,7 +180,7 @@ func (h *Handler) CustomerLogin(c *gin.Context) {
 		response.Fail(c, err)
 		return
 	}
-	h.writeCustomerCookie(c, res.SessionToken, int(res.SessionTTL.Seconds()))
+	h.customer.write(c, res.SessionToken, res.SessionTTL)
 	response.OK(c, customerLoginResponse{
 		UserID:      res.UserID,
 		Username:    res.Username,
@@ -182,7 +192,7 @@ func (h *Handler) CustomerLogin(c *gin.Context) {
 
 // CustomerRefresh 处理 POST /api/client/login/refresh。
 func (h *Handler) CustomerRefresh(c *gin.Context) {
-	sessionToken := h.readCookie(c, h.svc.Config().Customer.SessionCookieName)
+	sessionToken := h.customer.read(c)
 	res := h.svc.RefreshCustomerAccessToken(c.Request.Context(), sessionToken)
 	if res == nil {
 		response.Fail(c, errcode.Unauthorized("未登录或登录已过期"))
@@ -196,71 +206,49 @@ func (h *Handler) CustomerRefresh(c *gin.Context) {
 
 // CustomerLogout 处理 POST /api/client/login/outLogin。
 func (h *Handler) CustomerLogout(c *gin.Context) {
-	sessionToken := h.readCookie(c, h.svc.Config().Customer.SessionCookieName)
+	sessionToken := h.customer.read(c)
 	bearer := middleware.ExtractBearerToken(c)
 	h.svc.CustomerLogout(c.Request.Context(), sessionToken, bearer)
-	h.clearCustomerCookie(c)
+	h.customer.clear(c)
 	response.OK(c, nil)
 }
 
-func (h *Handler) writeAdminCookie(c *gin.Context, token string, ttlSeconds int) {
-	cfg := h.svc.Config().Admin
-	clearCookieAtPath(c.Writer, cfg.SessionCookieName, adminLegacyCookiePath, cfg.SessionCookieSecure)
-	setCookieAtPath(c.Writer, cfg.SessionCookieName, token, adminCookiePath, ttlSeconds, cfg.SessionCookieSecure)
+func bindJSON(c *gin.Context, req any) bool {
+	if err := c.ShouldBindJSON(req); err != nil {
+		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+		return false
+	}
+	return true
 }
 
-func (h *Handler) clearAdminCookie(c *gin.Context) {
-	cfg := h.svc.Config().Admin
-	clearCookieAtPath(c.Writer, cfg.SessionCookieName, adminCookiePath, cfg.SessionCookieSecure)
-	clearCookieAtPath(c.Writer, cfg.SessionCookieName, adminLegacyCookiePath, cfg.SessionCookieSecure)
+type sessionCookie struct {
+	name, path, legacyPath string
+	secure                 bool
 }
 
-func (h *Handler) writeCustomerCookie(c *gin.Context, token string, ttlSeconds int) {
-	cfg := h.svc.Config().Customer
-	clearCookieAtPath(c.Writer, cfg.SessionCookieName, customerLegacyCookiePath, cfg.SessionCookieSecure)
-	setCookieAtPath(c.Writer, cfg.SessionCookieName, token, customerCookiePath, ttlSeconds, cfg.SessionCookieSecure)
-}
-
-func (h *Handler) clearCustomerCookie(c *gin.Context) {
-	cfg := h.svc.Config().Customer
-	clearCookieAtPath(c.Writer, cfg.SessionCookieName, customerCookiePath, cfg.SessionCookieSecure)
-	clearCookieAtPath(c.Writer, cfg.SessionCookieName, customerLegacyCookiePath, cfg.SessionCookieSecure)
-}
-
-func setCookieAtPath(w http.ResponseWriter, name, value, path string, maxAgeSeconds int, secure bool) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     name,
-		Value:    value,
-		Path:     path,
-		MaxAge:   maxAgeSeconds,
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
-}
-
-func clearCookieAtPath(w http.ResponseWriter, name, path string, secure bool) {
-	// net/http 中 MaxAge < 0 才会输出 Max-Age=0
-	http.SetCookie(w, &http.Cookie{
-		Name:     name,
-		Value:    "",
-		Path:     path,
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
-}
-
-func (h *Handler) readCookie(c *gin.Context, name string) string {
-	for _, ck := range c.Request.Cookies() {
-		if ck.Name == name && ck.Value != "" {
-			return ck.Value
+func (ck sessionCookie) read(c *gin.Context) string {
+	// 旧路径的同名空 Cookie 不能遮住当前会话。
+	for _, cookie := range c.Request.CookiesNamed(ck.name) {
+		if cookie.Value != "" {
+			return cookie.Value
 		}
 	}
-	val, err := c.Cookie(name)
-	if err != nil {
-		return ""
-	}
-	return val
+	return ""
+}
+
+func (ck sessionCookie) write(c *gin.Context, token string, ttl time.Duration) {
+	ck.set(c, ck.legacyPath, "", -1)
+	ck.set(c, ck.path, token, int(ttl/time.Second))
+}
+
+func (ck sessionCookie) clear(c *gin.Context) {
+	ck.set(c, ck.path, "", -1)
+	ck.set(c, ck.legacyPath, "", -1)
+}
+
+func (ck sessionCookie) set(c *gin.Context, path, token string, age int) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name: ck.name, Value: token, Path: path, MaxAge: age,
+		HttpOnly: true, Secure: ck.secure, SameSite: http.SameSiteLaxMode,
+	})
 }

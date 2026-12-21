@@ -38,64 +38,58 @@ func (h *Handler) listOrders(c *gin.Context) {
 		response.Fail(c, errcode.Unauthorized("请先登录"))
 		return
 	}
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "15"))
-
-	res, err := h.svc.ListAdminOrders(
-		c.Request.Context(),
-		c.Query("domain"),
-		c.Query("sceneCode"),
-		c.Query("status"),
-		c.Query("keyword"),
-		page,
-		pageSize,
-	)
+	page, _ := strconv.Atoi(c.Query("page"))
+	size, _ := strconv.Atoi(c.Query("pageSize"))
+	orders, err := h.svc.ListAdminOrders(c.Request.Context(),
+		c.Query("domain"), c.Query("sceneCode"), c.Query("status"), c.Query("keyword"), page, size)
 	if err != nil {
 		response.Fail(c, err)
 		return
 	}
-	response.OK(c, res)
+	response.OK(c, orders)
+}
+
+func orderTarget(c *gin.Context) (int64, string, bool) {
+	admin := middleware.CurrentAdmin(c)
+	if admin == nil {
+		response.Fail(c, errcode.Unauthorized("请先登录"))
+		return 0, "", false
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("workOrderId")), 10, 64)
+	if err != nil || id <= 0 {
+		response.Fail(c, errcode.IllegalParam("工单 ID 不合法"))
+		return 0, "", false
+	}
+	return id, admin.UserID, true
 }
 
 func (h *Handler) getOrderDetail(c *gin.Context) {
-	admin := middleware.CurrentAdmin(c)
-	if admin == nil {
-		response.Fail(c, errcode.Unauthorized("请先登录"))
+	id, staff, ok := orderTarget(c)
+	if !ok {
 		return
 	}
-	workOrderID, err := strconv.ParseInt(strings.TrimSpace(c.Param("workOrderId")), 10, 64)
-	if err != nil || workOrderID <= 0 {
-		response.Fail(c, errcode.IllegalParam("工单 ID 不合法"))
+	detail, err := h.svc.GetAdminOrderDetail(c.Request.Context(), id, staff)
+	if err != nil {
+		response.Fail(c, err)
 		return
 	}
-	res, svcErr := h.svc.GetAdminOrderDetail(c.Request.Context(), workOrderID, admin.UserID)
-	if svcErr != nil {
-		response.Fail(c, svcErr)
-		return
-	}
-	response.OK(c, res)
+	response.OK(c, detail)
 }
 
 func (h *Handler) handleOrder(c *gin.Context) {
-	admin := middleware.CurrentAdmin(c)
-	if admin == nil {
-		response.Fail(c, errcode.Unauthorized("请先登录"))
-		return
-	}
-	workOrderID, err := strconv.ParseInt(strings.TrimSpace(c.Param("workOrderId")), 10, 64)
-	if err != nil || workOrderID <= 0 {
-		response.Fail(c, errcode.IllegalParam("工单 ID 不合法"))
+	id, staff, ok := orderTarget(c)
+	if !ok {
 		return
 	}
 	var req ticketsvc.AdminWorkOrderHandleRequest
-	if bindErr := c.ShouldBindJSON(&req); bindErr != nil {
+	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
 		return
 	}
-	res, svcErr := h.svc.HandleAdminOrder(c.Request.Context(), workOrderID, admin.UserID, req)
-	if svcErr != nil {
-		response.Fail(c, svcErr)
+	detail, err := h.svc.HandleAdminOrder(c.Request.Context(), id, staff, req)
+	if err != nil {
+		response.Fail(c, err)
 		return
 	}
-	response.OK(c, res)
+	response.OK(c, detail)
 }
