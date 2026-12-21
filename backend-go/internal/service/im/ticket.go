@@ -49,37 +49,14 @@ func (s *TicketService) Issue(ctx context.Context, actorType, actorID, accessTok
 		return nil, errcode.Internal("缓存服务不可用")
 	}
 
-	// 1. 复核短令牌有效性（若注入了 AuthVerifier）
-	if s.verifier != nil {
-		switch actorType {
-		case port.ActorCustomer:
-			ident, err := s.verifier.VerifyCustomerAccessToken(ctx, accessToken)
-			if err != nil || ident == nil || ident.UserID != actorID {
-				return nil, errcode.Unauthorized("登录已失效")
-			}
-		case port.ActorStaff:
-			ident, err := s.verifier.VerifyAdminAccessToken(ctx, accessToken)
-			if err != nil || ident == nil || ident.UserID != actorID {
-				return nil, errcode.Unauthorized("登录已失效")
-			}
-		default:
-			return nil, errcode.Unauthorized("身份类型不合法")
-		}
+	if actorType != port.ActorCustomer && actorType != port.ActorStaff {
+		return nil, errcode.Unauthorized("身份类型不合法")
+	}
+	if !s.verifyActor(ctx, actorType, actorID, accessToken) {
+		return nil, errcode.Unauthorized("登录已失效")
 	}
 
-	ticketTTLSec := 60
-	if s.cfg != nil && s.cfg.IM.TicketTTLSeconds > 0 {
-		ticketTTLSec = s.cfg.IM.TicketTTLSeconds
-	}
-	authTTLSec := 1800
-	if s.cfg != nil {
-		if actorType == port.ActorStaff && s.cfg.Auth.Admin.AccessTokenTTLSeconds > 0 {
-			authTTLSec = s.cfg.Auth.Admin.AccessTokenTTLSeconds
-		} else if actorType == port.ActorCustomer && s.cfg.Auth.Customer.AccessTokenTTLSeconds > 0 {
-			authTTLSec = s.cfg.Auth.Customer.AccessTokenTTLSeconds
-		}
-	}
-
+	ticketTTLSec, authTTLSec := s.ttls(actorType)
 	nowMs := time.Now().UnixMilli()
 	ticket := ids.NewID()
 	stored := ws.ConsumedTicket{
@@ -105,6 +82,36 @@ func (s *TicketService) Issue(ctx context.Context, actorType, actorID, accessTok
 	}, nil
 }
 
+func (s *TicketService) verifyActor(ctx context.Context, actorType, actorID, token string) bool {
+	if s.verifier == nil {
+		return true
+	}
+	if actorType == port.ActorCustomer {
+		user, err := s.verifier.VerifyCustomerAccessToken(ctx, token)
+		return err == nil && user != nil && user.UserID == actorID
+	}
+	admin, err := s.verifier.VerifyAdminAccessToken(ctx, token)
+	return err == nil && admin != nil && admin.UserID == actorID
+}
+
+func (s *TicketService) ttls(actorType string) (int, int) {
+	ticketTTL, accessTTL := 60, 1800
+	if s.cfg == nil {
+		return ticketTTL, accessTTL
+	}
+	if s.cfg.IM.TicketTTLSeconds > 0 {
+		ticketTTL = s.cfg.IM.TicketTTLSeconds
+	}
+	seconds := s.cfg.Auth.Customer.AccessTokenTTLSeconds
+	if actorType == port.ActorStaff {
+		seconds = s.cfg.Auth.Admin.AccessTokenTTLSeconds
+	}
+	if seconds > 0 {
+		accessTTL = seconds
+	}
+	return ticketTTL, accessTTL
+}
+
 // ConsumeTicket 使用 GETDEL 原子取走并销毁票据，保证同一张票据最多被一个 WebSocket 连接消费一次。
 func (s *TicketService) ConsumeTicket(ctx context.Context, ticket string) (*ws.ConsumedTicket, error) {
 	ticket = strings.TrimSpace(ticket)
@@ -121,7 +128,8 @@ func (s *TicketService) ConsumeTicket(ctx context.Context, ticket string) (*ws.C
 	if err := json.Unmarshal([]byte(raw), &consumed); err != nil {
 		return nil, errcode.Unauthorized("票据无效")
 	}
-	if consumed.ActorType == "" || consumed.ActorID == "" || consumed.AuthRef == "" ||
+	if (consumed.ActorType != port.ActorCustomer && consumed.ActorType != port.ActorStaff) ||
+		consumed.ActorID == "" || consumed.AuthRef == "" ||
 		consumed.AuthExpiresAtMs <= time.Now().UnixMilli() {
 		return nil, errcode.Unauthorized("票据对应的登录态已过期")
 	}

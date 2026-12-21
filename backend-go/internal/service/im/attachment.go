@@ -32,29 +32,29 @@ const (
 
 // AttachmentService 管理聊天图片与视频附件的直传凭证签发、完成确认、签名访问链接生成及过期回收。
 type AttachmentService struct {
-	cfg    *config.Config
 	db     *gorm.DB
 	signer *kodo.Signer
 	chat   *ChatService
 }
 
+func signerOrDefault(cfg *config.Config, signer *kodo.Signer) *kodo.Signer {
+	if signer != nil {
+		return signer
+	}
+	if cfg != nil {
+		return kodo.NewSigner(cfg.Kodo)
+	}
+	return kodo.NewSigner(config.KodoConfig{})
+}
+
 // NewAttachmentService 创建聊天媒体附件服务。
 func NewAttachmentService(cfg *config.Config, db *gorm.DB, signer *kodo.Signer, chat *ChatService) *AttachmentService {
-	if signer == nil && cfg != nil {
-		signer = kodo.NewSigner(cfg.Kodo)
-	} else if signer == nil {
-		signer = kodo.NewSigner(config.KodoConfig{})
-	}
-	return &AttachmentService{
-		cfg:    cfg,
-		db:     db,
-		signer: signer,
-		chat:   chat,
-	}
+	return &AttachmentService{db: db, signer: signerOrDefault(cfg, signer), chat: chat}
 }
 
 // Initiate 校验会话归属与媒体类型/大小限制，签发七牛云 Kodo 浏览器直传凭证。
 func (s *AttachmentService) Initiate(ctx context.Context, customerID, conversationID, name, mime string, size int64) (*AttachmentUploadDTO, error) {
+	conversationID = strings.TrimSpace(conversationID)
 	if err := s.chat.CheckReadable(ctx, port.ActorCustomer, customerID, conversationID); err != nil {
 		return nil, err
 	}
@@ -100,39 +100,46 @@ func (s *AttachmentService) Initiate(ctx context.Context, customerID, conversati
 }
 
 // Complete 确认客户端直传完成并将附件状态置为 READY，供后续发送消息时绑定。
+
 func (s *AttachmentService) Complete(ctx context.Context, customerID, attachmentID string) (*AttachmentDTO, error) {
 	attachmentID = strings.TrimSpace(attachmentID)
 	var att model.IMAttachment
-	if err := s.db.WithContext(ctx).Where("attachment_id = ?", attachmentID).First(&att).Error; err != nil {
-		return nil, errcode.Forbidden("没有附件权限")
-	}
-	if att.CustomerID != customerID {
-		return nil, errcode.Forbidden("没有附件权限")
-	}
-	if att.State == "DELETING" {
-		return nil, errcode.IllegalParam("附件已过期，请重新选择")
-	}
-	if att.State == "UPLOADING" {
-		if err := s.db.WithContext(ctx).Model(&model.IMAttachment{}).
-			Where("attachment_id = ? AND state = ?", attachmentID, "UPLOADING").
-			Update("state", "READY").Error; err != nil {
-			return nil, errcode.Internal("更新附件状态失败")
+	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		if err := LockForUpdate(db).Where("attachment_id = ?", attachmentID).Take(&att).Error; err != nil {
+			return missingAs(err, errcode.Forbidden("没有附件权限"))
 		}
+		if att.CustomerID != customerID {
+			return errcode.Forbidden("没有附件权限")
+		}
+		switch att.State {
+		case "READY":
+			return nil
+		case "UPLOADING":
+			return db.Model(&att).Update("state", "READY").Error
+		default:
+			return errcode.IllegalParam("附件已过期，请重新选择")
+		}
+	})
+	if err != nil {
+		return nil, err
 	}
-	return &AttachmentDTO{
-		ID:   att.AttachmentID,
-		Name: att.Name,
-		Mime: att.Mime,
-		Size: att.Size,
-	}, nil
+	return &AttachmentDTO{ID: att.AttachmentID, Name: att.Name, Mime: att.Mime, Size: att.Size}, nil
+}
+
+func (s *AttachmentService) readyAttachment(ctx context.Context, id string) (*model.IMAttachment, error) {
+	var att model.IMAttachment
+	err := s.db.WithContext(ctx).Where("attachment_id = ? AND state = ?", strings.TrimSpace(id), "READY").Take(&att).Error
+	if err != nil {
+		return nil, missingAs(err, errcode.IllegalParam("附件不存在"))
+	}
+	return &att, nil
 }
 
 // ReadURL 按客户或坐席的会话历史权限签发私有下载链接。
 func (s *AttachmentService) ReadURL(ctx context.Context, actorType, actorID, attachmentID string) (string, error) {
-	attachmentID = strings.TrimSpace(attachmentID)
-	var att model.IMAttachment
-	if err := s.db.WithContext(ctx).Where("attachment_id = ?", attachmentID).First(&att).Error; err != nil || att.State != "READY" {
-		return "", errcode.IllegalParam("附件不存在")
+	att, err := s.readyAttachment(ctx, attachmentID)
+	if err != nil {
+		return "", err
 	}
 	if err := s.chat.CheckReadable(ctx, actorType, actorID, att.ConversationID); err != nil {
 		return "", err
@@ -148,40 +155,26 @@ func (s *AttachmentService) ReadURLForStaffWorkOrder(ctx context.Context, staffI
 	if !IsValidID(staffID) {
 		return "", errcode.Forbidden("仅后台坐席可预览工单附件")
 	}
-	var att model.IMAttachment
-	if err := s.db.WithContext(ctx).Where("attachment_id = ?", strings.TrimSpace(attachmentID)).First(&att).Error; err != nil {
-		return "", errcode.IllegalParam("附件不存在")
+
+	att, err := s.readyAttachment(ctx, attachmentID)
+	if err != nil {
+		return "", err
 	}
-	if att.State != "READY" || att.MessageID == nil || strings.TrimSpace(*att.MessageID) == "" {
+	if att.MessageID == nil || strings.TrimSpace(*att.MessageID) == "" {
 		return "", errcode.IllegalParam("附件不存在")
 	}
 	return s.signer.PrivateDownloadURL(att.ObjectKey, 2*time.Hour), nil
 }
 
-// CleanupExpired 回收超过 24 小时仍未绑定消息的孤立附件记录。
+// CleanupExpired 分批删除孤立附件，真正删除时再次校验绑定，避免与发送竞争。
 func (s *AttachmentService) CleanupExpired(ctx context.Context) (int, error) {
+	db := s.db.WithContext(ctx)
 	cutoff := time.Now().Add(-24 * time.Hour)
-	var expired []model.IMAttachment
-	if err := s.db.WithContext(ctx).
-		Where("message_id IS NULL AND created_at < ?", cutoff).
-		Limit(50).
-		Find(&expired).Error; err != nil {
+	var keys []string
+	if err := db.Model(&model.IMAttachment{}).Where("message_id IS NULL AND created_at < ?", cutoff).
+		Order("created_at,attachment_id").Limit(50).Pluck("attachment_id", &keys).Error; err != nil || len(keys) == 0 {
 		return 0, err
 	}
-	removed := 0
-	for _, att := range expired {
-		res := s.db.WithContext(ctx).
-			Model(&model.IMAttachment{}).
-			Where("attachment_id = ? AND message_id IS NULL AND created_at < ?", att.AttachmentID, cutoff).
-			Update("state", "DELETING")
-		if res.Error != nil || res.RowsAffected == 0 {
-			continue
-		}
-		if err := s.db.WithContext(ctx).
-			Where("attachment_id = ? AND state = ? AND message_id IS NULL", att.AttachmentID, "DELETING").
-			Delete(&model.IMAttachment{}).Error; err == nil {
-			removed++
-		}
-	}
-	return removed, nil
+	res := db.Where("attachment_id IN ? AND message_id IS NULL AND created_at < ?", keys, cutoff).Delete(&model.IMAttachment{})
+	return int(res.RowsAffected), res.Error
 }

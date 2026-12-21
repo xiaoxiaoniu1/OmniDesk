@@ -1,11 +1,12 @@
 package im
 
 import (
+	"cmp"
 	"context"
-	"fmt"
-	"math/rand"
-	"os"
-	"sort"
+	"errors"
+	"math/rand/v2"
+	"slices"
+
 	"strings"
 	"sync"
 	"time"
@@ -13,11 +14,7 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/config"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/model"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/ids"
-	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/logger"
-	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
-	"go.uber.org/zap"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // AssignWorker 负责人工排队队列的 1s 自动分配（按技能组最高优先级 + 组内优先级与剩余容量饱和度排序）及超时安抚提示。
@@ -26,45 +23,15 @@ type AssignWorker struct {
 	db         *gorm.DB
 	staffSvc   *StaffService
 	handoffSvc *HandoffService
-	instanceID string
-
-	rngMu sync.Mutex
-	rng   *rand.Rand
 
 	lifecycleMu sync.Mutex
 	cancel      context.CancelFunc
-	wg          sync.WaitGroup
+	done        chan struct{}
 }
 
-// NewAssignWorker 创建自动分配后台工作者，并自动向 HandoffService 注册入队钩子。
+// NewAssignWorker 创建自动分配后台工作者。任务由接管事务直接写入。
 func NewAssignWorker(cfg *config.Config, db *gorm.DB, staffSvc *StaffService, handoffSvc *HandoffService) *AssignWorker {
-	host, _ := os.Hostname()
-	if strings.TrimSpace(host) == "" {
-		host = ids.NewID()[:8]
-	}
-	w := &AssignWorker{
-		cfg:        cfg,
-		db:         db,
-		staffSvc:   staffSvc,
-		handoffSvc: handoffSvc,
-		instanceID: host,
-		rng:        rand.New(rand.NewSource(time.Now().UnixNano())),
-	}
-	if handoffSvc != nil {
-		handoffSvc.SetEnqueueFunc(w.Enqueue)
-	}
-	return w
-}
-
-func (w *AssignWorker) assignEnabled() bool {
-	if w.cfg == nil {
-		return true
-	}
-	// config.yaml 默认 true；零值 Config 在单测中若显式构造 AssignWorker 也允许运行
-	if w.cfg.IM.Assign.LeaseSeconds == 0 && w.cfg.IM.Assign.SweepBatch == 0 && !w.cfg.IM.Assign.Enabled {
-		return true
-	}
-	return w.cfg.IM.Assign.Enabled
+	return &AssignWorker{cfg: cfg, db: db, staffSvc: staffSvc, handoffSvc: handoffSvc}
 }
 
 func (w *AssignWorker) sweepBatch() int {
@@ -90,7 +57,7 @@ func (w *AssignWorker) maxWaitDuration() time.Duration {
 	return time.Duration(mins) * time.Minute
 }
 
-// Start 启动每秒巡检与自动分配协程。
+// Start 每轮启动独立的退出信号，避免 Stop 等待下一轮的协程。
 func (w *AssignWorker) Start(parent context.Context) {
 	w.lifecycleMu.Lock()
 	defer w.lifecycleMu.Unlock()
@@ -98,455 +65,167 @@ func (w *AssignWorker) Start(parent context.Context) {
 		return
 	}
 	ctx, cancel := context.WithCancel(parent)
-	w.cancel = cancel
-	w.wg.Add(1)
+	done := make(chan struct{})
+	w.cancel, w.done = cancel, done
 	go func() {
-		defer w.wg.Done()
-		ticker := time.NewTicker(1 * time.Second)
-		prepTicker := time.NewTicker(15 * time.Second)
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		prep := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
-		defer prepTicker.Stop()
-
+		defer prep.Stop()
 		w.PrepareRound(ctx)
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-prepTicker.C:
+			case <-prep.C:
 				w.PrepareRound(ctx)
 			case <-ticker.C:
-				_, _ = w.DistributeOnce(ctx)
+				_, err := w.DistributeOnce(ctx)
+				reportFailure("distribute IM session", err)
 			}
 		}
 	}()
 }
 
-// Stop 优雅停止自动分配后台协程。
+// Stop 取消并等待当前分配协程，可与其他启停操作并发执行。
 func (w *AssignWorker) Stop() {
 	w.lifecycleMu.Lock()
-	cancel := w.cancel
-	w.cancel = nil
-	w.lifecycleMu.Unlock()
-	if cancel != nil {
-		cancel()
-		w.wg.Wait()
+	defer w.lifecycleMu.Unlock()
+	if w.cancel != nil {
+		w.cancel()
+		<-w.done
+		w.cancel, w.done = nil, nil
 	}
 }
 
-// Enqueue 登记或重置一条人工小会话的排队分配任务。
-func (w *AssignWorker) Enqueue(ctx context.Context, conversationID, sessionID string) {
-	if !w.assignEnabled() {
-		return
-	}
-	enqueueAssignTaskDB(ctx, w.cfg, w.db, conversationID, sessionID)
-}
-
-func enqueueAssignTaskDB(ctx context.Context, _ *config.Config, db *gorm.DB, conversationID, sessionID string) {
-	if db == nil || !IsValidID(conversationID) || !IsValidID(sessionID) {
-		return
-	}
-	now := time.Now()
-	var existing model.IMAssignTask
-	if err := db.WithContext(ctx).Where("session_id = ?", sessionID).First(&existing).Error; err == nil {
-		if existing.Status != "PENDING" {
-			_ = db.WithContext(ctx).Model(&model.IMAssignTask{}).
-				Where("task_id = ? AND status <> ?", existing.TaskID, "PENDING").
-				Updates(map[string]any{
-					"status":      "PENDING",
-					"attempts":    0,
-					"next_run_at": now,
-					"queued_at":   now,
-					"lease_until": nil,
-					"lease_owner": nil,
-					"staff_id":    nil,
-					"notified":    0,
-					"updated_at":  now,
-				}).Error
-		}
-		return
-	}
-
-	task := model.IMAssignTask{
-		TaskID:         ids.NewID(),
-		ConversationID: conversationID,
-		SessionID:      sessionID,
-		Status:         "PENDING",
-		Attempts:       0,
-		NextRunAt:      now,
-		QueuedAt:       now,
-		Notified:       0,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
-	_ = db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&task).Error
-}
-
-// PrepareRound 补登记遗漏的排队会话，并向排队超时的客户发送一次系统繁忙提醒。
-func (w *AssignWorker) PrepareRound(ctx context.Context) {
-	if !w.assignEnabled() || w.db == nil {
-		return
-	}
-	now := time.Now()
-	batch := w.sweepBatch()
-
-	// 1. 补登记没有 im_assign_task 的 QUEUEING 人工小会话
-	var openQueued []model.IMSession
-	_ = w.db.WithContext(ctx).
-		Where("session_kind = ? AND status = ? AND mode = ? AND (assigned_staff_id IS NULL OR assigned_staff_id = '') AND expires_at > ?",
-			KindHuman, StatusOpen, ModeQueueing, now).
-		Order("id ASC").
-		Limit(batch).
-		Find(&openQueued).Error
-
-	for _, sess := range openQueued {
-		var cnt int64
-		_ = w.db.WithContext(ctx).Model(&model.IMAssignTask{}).Where("session_id = ?", sess.SessionID).Count(&cnt).Error
-		if cnt == 0 {
-			w.Enqueue(ctx, sess.ConversationID, sess.SessionID)
-		}
-	}
-
-	// 2. 向排队等待超过阈值的客户发送一次系统提醒
-	if w.handoffSvc == nil {
-		return
-	}
-	deadline := now.Add(-w.maxWaitDuration())
-	var overdue []model.IMAssignTask
-	_ = w.db.WithContext(ctx).
-		Where("status = ? AND notified = 0 AND queued_at <= ?", "PENDING", deadline).
-		Order("queued_at ASC, id ASC").
-		Limit(batch).
-		Find(&overdue).Error
-
-	for _, task := range overdue {
-		if _, err := w.handoffSvc.NotifyQueued(ctx, task.ConversationID, NoticeBusy); err == nil {
-			_ = w.db.WithContext(ctx).Model(&model.IMAssignTask{}).
-				Where("task_id = ? AND notified = 0", task.TaskID).
-				Updates(map[string]any{
-					"notified":   1,
-					"updated_at": time.Now(),
-				}).Error
-		}
-	}
-}
-
-// DistributeOnce 执行一轮先来先服务排队分配，成功接入一条会话后返回 true。
+// DistributeOnce 按排队时间尝试接入，单轮至多分配一个小会话。
 func (w *AssignWorker) DistributeOnce(ctx context.Context) (bool, error) {
-	if !w.assignEnabled() || w.db == nil || w.staffSvc == nil || w.handoffSvc == nil {
+	if !assignmentEnabled(w.cfg) || w.db == nil || w.staffSvc == nil || w.handoffSvc == nil {
 		return false, nil
 	}
-	now := time.Now()
 	var pending []model.IMAssignTask
-	if err := w.db.WithContext(ctx).
-		Where("status = ? AND (lease_until IS NULL OR lease_until < ?)", "PENDING", now).
-		Order("queued_at ASC, id ASC").
-		Limit(w.sweepBatch()).
-		Find(&pending).Error; err != nil || len(pending) == 0 {
+	err := w.db.WithContext(ctx).Where("status = ? AND (lease_until IS NULL OR lease_until <= ?)", taskPending, time.Now()).
+		Order("queued_at, id").Limit(w.sweepBatch()).Find(&pending).Error
+	if err != nil || len(pending) == 0 {
 		return false, err
 	}
-
 	candidates, err := w.staffSvc.OnlineAssignableStaff(ctx)
 	if err != nil || len(candidates) == 0 {
 		return false, err
 	}
-
-	groups := OrderSkillGroups(candidates)
+	ordered := make([]StaffLoadCandidate, 0, len(candidates))
+	for _, group := range OrderSkillGroups(candidates) {
+		sortGroupCandidates(group)
+		ordered = append(ordered, group...)
+	}
 	for _, task := range pending {
 		if !IsValidID(task.TaskID) {
 			continue
 		}
-		if w.tryAssignOne(ctx, task, groups) {
-			return true, nil
+		assigned, err := w.tryAssignOne(ctx, task, ordered)
+		if err != nil || assigned {
+			return assigned, err
 		}
 	}
 	return false, nil
 }
 
-func (w *AssignWorker) tryAssignOne(ctx context.Context, task model.IMAssignTask, groups [][]StaffLoadCandidate) bool {
+func (w *AssignWorker) tryAssignOne(ctx context.Context, task model.IMAssignTask, candidates []StaffLoadCandidate) (bool, error) {
 	now := time.Now()
-	leaseUntil := now.Add(w.leaseDuration())
-	res := w.db.WithContext(ctx).Model(&model.IMAssignTask{}).
-		Where("task_id = ? AND status = ? AND (lease_until IS NULL OR lease_until < ?)", task.TaskID, "PENDING", now).
-		Updates(map[string]any{
-			"lease_until": leaseUntil,
-			"lease_owner": w.instanceID,
-			"updated_at":  now,
-		})
+	// 每次尝试独占一个租约标识，同一实例并发巡检也不能相互释放租约。
+	owner := ids.NewID()
+	db := w.db.WithContext(ctx)
+	res := db.Model(&model.IMAssignTask{}).
+		Where("task_id = ? AND status = ? AND queued_at = ?", task.TaskID, taskPending, task.QueuedAt).
+		Where("(lease_until IS NULL OR lease_until <= ?)", now).
+		Updates(map[string]any{"lease_owner": owner, "lease_until": now.Add(w.leaseDuration())})
 	if res.Error != nil || res.RowsAffected == 0 {
-		return false
+		return false, res.Error
 	}
 
-	settled := false
-	defer func() {
-		if !settled {
-			_ = w.db.WithContext(ctx).Model(&model.IMAssignTask{}).
-				Where("task_id = ? AND status = ?", task.TaskID, "PENDING").
-				Updates(map[string]any{
-					"attempts":    gorm.Expr("attempts + 1"),
-					"next_run_at": time.Now(),
-					"lease_until": nil,
-					"lease_owner": nil,
-					"updated_at":  time.Now(),
-				}).Error
+	var claimErr error
+	for _, cand := range candidates {
+		assigned, err := w.claimLeased(ctx, task, owner, cand)
+		if errors.Is(err, errCandidateUnavailable) {
+			continue
 		}
-	}()
-
-	var sess model.IMSession
-	if err := w.db.WithContext(ctx).Where("session_id = ?", task.SessionID).First(&sess).Error; err != nil {
-		w.finishTask(ctx, task.TaskID, nil)
-		settled = true
-		return false
-	}
-	if !isUnassignedQueue(&sess) {
-		w.finishTask(ctx, task.TaskID, &sess)
-		settled = true
-		return false
-	}
-
-	for _, group := range groups {
-		ordered := w.sortGroupCandidates(group)
-		for _, cand := range ordered {
-			maxCap := cand.Capacity
-			if maxCap < 1 {
-				maxCap = 1
-			}
-			if cand.ActiveCount >= maxCap {
-				continue
-			}
-			if _, err := w.handoffSvc.ClaimWithDisplayName(ctx, cand.StaffID, task.ConversationID, cand.DisplayName); err == nil {
-				_ = w.db.WithContext(ctx).Model(&model.IMAssignTask{}).
-					Where("task_id = ? AND status <> ?", task.TaskID, "CANCELLED").
-					Updates(map[string]any{
-						"status":      "ASSIGNED",
-						"staff_id":    cand.StaffID,
-						"lease_until": nil,
-						"lease_owner": nil,
-						"updated_at":  time.Now(),
-					}).Error
-				settled = true
-				logger.L().Info("im queue auto-assigned to staff",
-					zap.String("conversationId", task.ConversationID),
-					zap.String("sessionId", task.SessionID),
-					zap.String("staffId", cand.StaffID),
-				)
-				return true
-			}
-
-			var after model.IMSession
-			if err := w.db.WithContext(ctx).Where("session_id = ?", task.SessionID).First(&after).Error; err != nil || !isUnassignedQueue(&after) {
-				if err == nil {
-					w.finishTask(ctx, task.TaskID, &after)
-				} else {
-					w.finishTask(ctx, task.TaskID, nil)
-				}
-				settled = true
-				return false
-			}
+		if err == nil {
+			return assigned, nil
 		}
+		claimErr = err
+		break
 	}
-	return false
+	err := releaseLease(db, task.TaskID, owner)
+	return false, errors.Join(claimErr, err)
 }
 
-func (w *AssignWorker) finishTask(ctx context.Context, taskID string, sess *model.IMSession) {
-	now := time.Now()
-	if sess != nil && sess.AssignedStaffID != nil && *sess.AssignedStaffID != "" &&
-		sess.Status == StatusOpen && (sess.Mode == ModeQueueing || sess.Mode == ModeHumanAgent) {
-		_ = w.db.WithContext(ctx).Model(&model.IMAssignTask{}).
-			Where("task_id = ? AND status <> ?", taskID, "CANCELLED").
-			Updates(map[string]any{
-				"status":      "ASSIGNED",
-				"staff_id":    *sess.AssignedStaffID,
-				"lease_until": nil,
-				"lease_owner": nil,
-				"updated_at":  now,
-			}).Error
-		return
-	}
-	_ = w.db.WithContext(ctx).Model(&model.IMAssignTask{}).
-		Where("task_id = ? AND status <> ?", taskID, "ASSIGNED").
-		Updates(map[string]any{
-			"status":      "CANCELLED",
-			"lease_until": nil,
-			"lease_owner": nil,
-			"updated_at":  now,
-		}).Error
+func releaseLease(db *gorm.DB, taskID, owner string) error {
+	return db.Model(&model.IMAssignTask{}).Where("task_id = ? AND status = ? AND lease_owner = ?", taskID, taskPending, owner).
+		Updates(map[string]any{"lease_owner": nil, "lease_until": nil, "attempts": gorm.Expr("attempts + 1"), "next_run_at": time.Now()}).Error
 }
 
-func isUnassignedQueue(sess *model.IMSession) bool {
-	if sess == nil {
-		return false
-	}
-	return sess.Status == StatusOpen &&
-		sess.Mode == ModeQueueing &&
-		(sess.AssignedStaffID == nil || strings.TrimSpace(*sess.AssignedStaffID) == "")
+func (w *AssignWorker) claimLeased(ctx context.Context, task model.IMAssignTask, owner string, cand StaffLoadCandidate) (bool, error) {
+	h := w.handoffSvc
+	assigned := false
+	err := h.chat.transact(ctx, task.ConversationID, func(t *conversationTx) error {
+		var leased model.IMAssignTask
+		err := LockForUpdate(t.db).Where("task_id = ? AND session_id = ? AND status = ? AND lease_owner = ? AND lease_until > ?",
+			task.TaskID, task.SessionID, taskPending, owner, time.Now()).Take(&leased).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if t.human == nil || t.human.SessionID != leased.SessionID {
+			return cancelPending(t.db, []string{leased.SessionID}, t.now)
+		}
+		if !isUnassignedQueue(t.human) {
+			if staffIDOf(t.human) != "" {
+				return markAssigned(t.db, t.human, t.now)
+			}
+			return cancelPending(t.db, []string{leased.SessionID}, t.now)
+		}
+		if err := h.assignStaff(t, cand.StaffID, NoticeClaimed(cand.DisplayName), true); err != nil {
+			return err
+		}
+		assigned = true
+		return nil
+	})
+	return assigned && err == nil, err
 }
 
 // OrderSkillGroups 按组内最高技能优先级降序排列各技能组候选坐席。
 func OrderSkillGroups(candidates []StaffLoadCandidate) [][]StaffLoadCandidate {
 	grouped := make(map[string][]StaffLoadCandidate)
-	var keys []string
-	for _, c := range candidates {
-		g := strings.TrimSpace(c.SkillGroup)
-		if _, exists := grouped[g]; !exists {
-			keys = append(keys, g)
+	priority := make(map[string]int)
+	keys := make([]string, 0)
+	for _, candidate := range candidates {
+		key := strings.TrimSpace(candidate.SkillGroup)
+		if _, exists := grouped[key]; !exists {
+			keys = append(keys, key)
 		}
-		grouped[g] = append(grouped[g], c)
+		grouped[key] = append(grouped[key], candidate)
+		priority[key] = max(priority[key], candidate.Priority)
 	}
-	groups := make([][]StaffLoadCandidate, 0, len(keys))
-	for _, k := range keys {
-		groups = append(groups, grouped[k])
-	}
-	sort.SliceStable(groups, func(i, j int) bool {
-		si := maxGroupPriority(groups[i])
-		sj := maxGroupPriority(groups[j])
-		if si != sj {
-			return si > sj
-		}
-		gi := strings.TrimSpace(groups[i][0].SkillGroup)
-		gj := strings.TrimSpace(groups[j][0].SkillGroup)
-		return gi < gj
+	slices.SortFunc(keys, func(a, b string) int {
+		return cmp.Or(cmp.Compare(priority[b], priority[a]), strings.Compare(a, b))
 	})
+	groups := make([][]StaffLoadCandidate, 0, len(keys))
+	for _, key := range keys {
+		groups = append(groups, grouped[key])
+	}
 	return groups
 }
 
-func (w *AssignWorker) sortGroupCandidates(group []StaffLoadCandidate) []StaffLoadCandidate {
-	cp := make([]StaffLoadCandidate, len(group))
-	copy(cp, group)
-	if len(cp) > 1 {
-		w.rngMu.Lock()
-		w.rng.Shuffle(len(cp), func(i, j int) { cp[i], cp[j] = cp[j], cp[i] })
-		w.rngMu.Unlock()
-	}
-	sort.SliceStable(cp, func(i, j int) bool {
-		if cp[i].Priority != cp[j].Priority {
-			return cp[i].Priority > cp[j].Priority
+// 组内先按优先级降序，再按负载比例升序；同级同负载随机打散。
+func sortGroupCandidates(group []StaffLoadCandidate) {
+	rand.Shuffle(len(group), func(i, j int) { group[i], group[j] = group[j], group[i] })
+	slices.SortStableFunc(group, func(a, b StaffLoadCandidate) int {
+		if a.Priority != b.Priority {
+			return cmp.Compare(b.Priority, a.Priority)
 		}
-		capI := cp[i].Capacity
-		if capI < 1 {
-			capI = 1
-		}
-		capJ := cp[j].Capacity
-		if capJ < 1 {
-			capJ = 1
-		}
-		// 交叉相乘比较饱和度 active/capacity，越小剩余比例越大
-		return int64(cp[i].ActiveCount)*int64(capJ) < int64(cp[j].ActiveCount)*int64(capI)
+		return cmp.Compare(int64(a.ActiveCount)*int64(max(1, b.Capacity)), int64(b.ActiveCount)*int64(max(1, a.Capacity)))
 	})
-	return cp
-}
-
-func maxGroupPriority(group []StaffLoadCandidate) int {
-	best := 0
-	for _, item := range group {
-		if item.Priority > best {
-			best = item.Priority
-		}
-	}
-	return best
-}
-
-// MaintenanceHandlers 导出可注册到动态定时任务调度器的内置 IM 维护脚本切片。
-func MaintenanceHandlers(cfg *config.Config, db *gorm.DB, attSvc *AttachmentService, assignWorker *AssignWorker) []port.ScheduleHandler {
-	handlers := []port.ScheduleHandler{
-		&sessionOutboxMaintenanceHandler{cfg: cfg, db: db},
-	}
-	if attSvc != nil {
-		handlers = append(handlers, &attachmentCleanupHandler{attSvc: attSvc})
-	}
-	if assignWorker != nil {
-		handlers = append(handlers, &assignSweepHandler{worker: assignWorker})
-	}
-	return handlers
-}
-
-type sessionOutboxMaintenanceHandler struct {
-	cfg *config.Config
-	db  *gorm.DB
-}
-
-func (h *sessionOutboxMaintenanceHandler) ScriptCode() string  { return "im_session_maintenance" }
-func (h *sessionOutboxMaintenanceHandler) DisplayName() string { return "IM 到期会话与 Outbox 清理" }
-func (h *sessionOutboxMaintenanceHandler) DefaultCron() string { return "*/30 * * * * *" }
-func (h *sessionOutboxMaintenanceHandler) DefaultDescription() string {
-	return "结束到期小会话并分批清理已完成的 Outbox 事件"
-}
-
-func (h *sessionOutboxMaintenanceHandler) Execute(ctx context.Context) (string, error) {
-	if h.db == nil {
-		return "skipped: nil db", nil
-	}
-	now := time.Now()
-	expRes := h.db.WithContext(ctx).Model(&model.IMSession{}).
-		Where("status = ? AND expires_at <= ?", StatusOpen, now).
-		Updates(map[string]any{
-			"status":                StatusEnded,
-			"mode":                  ModeClosed,
-			"current_generation_id": nil,
-			"ended_at":              now,
-			"updated_at":            now,
-		})
-	if expRes.Error != nil {
-		return "", expRes.Error
-	}
-
-	retentionHours := 24
-	if h.cfg != nil && h.cfg.IM.OutboxRetentionHours > 0 {
-		retentionHours = h.cfg.IM.OutboxRetentionHours
-	}
-	cutoff := now.Add(-time.Duration(retentionHours) * time.Hour)
-
-	var doneIDs []int64
-	if err := h.db.WithContext(ctx).Model(&model.IMOutbox{}).
-		Where("status = ? AND updated_at < ?", "DONE", cutoff).
-		Order("id ASC").
-		Limit(500).
-		Pluck("id", &doneIDs).Error; err != nil {
-		return "", err
-	}
-	var purged int64
-	if len(doneIDs) > 0 {
-		delRes := h.db.WithContext(ctx).Where("id IN ?", doneIDs).Delete(&model.IMOutbox{})
-		if delRes.Error != nil {
-			return "", delRes.Error
-		}
-		purged = delRes.RowsAffected
-	}
-	return fmt.Sprintf("expired_sessions=%d purged_outbox=%d", expRes.RowsAffected, purged), nil
-}
-
-type attachmentCleanupHandler struct {
-	attSvc *AttachmentService
-}
-
-func (h *attachmentCleanupHandler) ScriptCode() string  { return "im_attachment_cleanup" }
-func (h *attachmentCleanupHandler) DisplayName() string { return "未发送过期媒体附件回收" }
-func (h *attachmentCleanupHandler) DefaultCron() string { return "0 * * * *" }
-func (h *attachmentCleanupHandler) DefaultDescription() string {
-	return "定期回收未发送的过期图片和视频附件"
-}
-
-func (h *attachmentCleanupHandler) Execute(ctx context.Context) (string, error) {
-	removed, err := h.attSvc.CleanupExpired(ctx)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("removed_attachments=%d", removed), nil
-}
-
-type assignSweepHandler struct {
-	worker *AssignWorker
-}
-
-func (h *assignSweepHandler) ScriptCode() string         { return "im_staff_assign_sweep" }
-func (h *assignSweepHandler) DisplayName() string        { return "人工排队会话分配巡检" }
-func (h *assignSweepHandler) DefaultCron() string        { return "* * * * *" }
-func (h *assignSweepHandler) DefaultDescription() string { return "转人工排队会话自动分配巡检" }
-
-func (h *assignSweepHandler) Execute(ctx context.Context) (string, error) {
-	h.worker.PrepareRound(ctx)
-	assigned, err := h.worker.DistributeOnce(ctx)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("assigned=%v", assigned), nil
 }

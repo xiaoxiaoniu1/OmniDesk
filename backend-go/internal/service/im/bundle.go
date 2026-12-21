@@ -33,6 +33,7 @@ func NewBundle(
 	realtimePort port.RealtimePort,
 	evalRecorder port.EvalTraceRecorder,
 ) *Bundle {
+	signer = signerOrDefault(cfg, signer)
 	tickets := NewTicketService(cfg, rdb, verifier)
 	chat := NewChatService(cfg, db, rdb, signer, sysCfg, faqPort, outboxPub, realtimePort, evalRecorder)
 	handoff := NewHandoffService(cfg, db, chat)

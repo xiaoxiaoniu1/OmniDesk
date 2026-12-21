@@ -3,6 +3,7 @@ package im
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -57,23 +58,51 @@ func (s *StaffService) getRealtimePort() port.RealtimePort {
 	return s.realtimePort
 }
 
-// ListConfigs 查询全部后台账号及其客服分配配置（未初始化资料行时回退默认优先级与压力值）。
+func displayName(u model.AdminUser) string {
+	if name := strings.TrimSpace(u.Nickname); name != "" {
+		return name
+	}
+	return u.Email
+}
+
+func staffName(db *gorm.DB, id string) (string, error) {
+	if id == "" {
+		return "", nil
+	}
+	var u model.AdminUser
+	err := db.Select("nickname,email").Where("user_id = ?", id).Take(&u).Error
+	return displayName(u), missingAs(err, nil)
+}
+
+type staffRow struct {
+	model.AdminUser
+	Capacity, Priority     int
+	SkillGroup, WorkStatus string
+}
+
+func staffDirectory(db *gorm.DB) ([]staffRow, error) {
+	var rows []staffRow
+	err := db.Table("admin_user AS u").
+		Select(`u.user_id, u.nickname, u.email, u.status, p.skill_group, p.status AS work_status,
+			COALESCE(p.priority,?) AS priority, CASE WHEN p.capacity > 0 THEN p.capacity ELSE ? END AS capacity`, DefaultStaffPriority, DefaultStaffCapacity).
+		Joins("LEFT JOIN im_staff_profile p ON p.staff_id = u.user_id").Order("u.id").Find(&rows).Error
+	return rows, err
+}
+
+func (r staffRow) config() StaffConfigDTO {
+	return StaffConfigDTO{StaffID: r.UserID, Nickname: displayName(r.AdminUser), Email: r.Email,
+		Priority: r.Priority, Capacity: r.Capacity, SkillGroup: r.SkillGroup, Enabled: r.Status == 1}
+}
+
+// ListConfigs 查询后台账号及其客服分配配置。
 func (s *StaffService) ListConfigs(ctx context.Context) ([]StaffConfigDTO, error) {
-	var users []model.AdminUser
-	if err := s.db.WithContext(ctx).Order("id ASC").Find(&users).Error; err != nil {
+	rows, err := staffDirectory(s.db.WithContext(ctx))
+	if err != nil {
 		return nil, err
 	}
-	var profiles []model.IMStaffProfile
-	_ = s.db.WithContext(ctx).Find(&profiles).Error
-	profMap := make(map[string]model.IMStaffProfile, len(profiles))
-	for _, p := range profiles {
-		profMap[p.StaffID] = p
-	}
-
-	out := make([]StaffConfigDTO, 0, len(users))
-	for _, u := range users {
-		p, hasProf := profMap[u.UserID]
-		out = append(out, toStaffConfigDTO(u, p, hasProf))
+	out := make([]StaffConfigDTO, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, row.config())
 	}
 	return out, nil
 }
@@ -86,10 +115,6 @@ func (s *StaffService) SaveConfig(ctx context.Context, staffID string, input Sta
 	}
 
 	var user model.AdminUser
-	if err := s.db.WithContext(ctx).Where("user_id = ?", staffID).First(&user).Error; err != nil {
-		return nil, errcode.IllegalParam("客服不存在")
-	}
-
 	name := strings.TrimSpace(input.Nickname)
 	if name == "" || utf8.RuneCountInString(name) > 64 || input.Priority == nil || input.Capacity == nil || input.Enabled == nil {
 		return nil, errcode.IllegalParam("客服配置不完整")
@@ -114,6 +139,9 @@ func (s *StaffService) SaveConfig(ctx context.Context, staffID string, input Sta
 
 	now := time.Now()
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := LockForUpdate(tx).Where("user_id = ?", staffID).Take(&user).Error; err != nil {
+			return missingAs(err, errcode.IllegalParam("客服不存在"))
+		}
 		if err := tx.Model(&model.AdminUser{}).Where("user_id = ?", staffID).Updates(map[string]any{
 			"nickname":    name,
 			"status":      statusVal,
@@ -142,13 +170,7 @@ func (s *StaffService) SaveConfig(ctx context.Context, staffID string, input Sta
 
 	user.Nickname = name
 	user.Status = statusVal
-	savedProf := model.IMStaffProfile{
-		StaffID:    staffID,
-		Capacity:   capacity,
-		Priority:   priority,
-		SkillGroup: group,
-	}
-	dto := toStaffConfigDTO(user, savedProf, true)
+	dto := staffRow{AdminUser: user, Capacity: capacity, Priority: priority, SkillGroup: group}.config()
 	return &dto, nil
 }
 
@@ -160,10 +182,12 @@ func (s *StaffService) GetStatus(ctx context.Context, staffID string) (*StaffSta
 	}
 	var prof model.IMStaffProfile
 	status := StaffStatusAvailable
-	if err := s.db.WithContext(ctx).Where("staff_id = ?", staffID).First(&prof).Error; err == nil {
-		if parsed, ok := parseStaffStatus(prof.Status); ok {
-			status = parsed
-		}
+	err := s.db.WithContext(ctx).Where("staff_id = ?", staffID).Take(&prof).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	if parsed, ok := parseStaffStatus(prof.Status); ok {
+		status = parsed
 	}
 	return &StaffStatusDTO{
 		StaffID: staffID,
@@ -216,122 +240,93 @@ func (s *StaffService) OnlineAssignableStaff(ctx context.Context) ([]StaffLoadCa
 	return candidates, err
 }
 
+func activeStaffSessions(db *gorm.DB, now time.Time) *gorm.DB {
+	return db.Model(&model.IMSession{}).
+		Where("session_kind = ? AND status = ? AND expires_at > ? AND mode IN ?",
+			KindHuman, StatusOpen, now, []string{ModeHumanAgent, ModeQueueing})
+}
+
 func (s *StaffService) collectStaffSnapshot(ctx context.Context) ([]StaffOverviewDTO, []StaffLoadCandidate, error) {
-	var users []model.AdminUser
-	if err := s.db.WithContext(ctx).Where("status = 1").Order("id ASC").Find(&users).Error; err != nil {
+	db := s.db.WithContext(ctx)
+	users, err := staffDirectory(db.Where("u.status = 1"))
+	if err != nil {
 		return nil, nil, err
 	}
 	if len(users) == 0 {
 		return []StaffOverviewDTO{}, nil, nil
 	}
-
-	var profiles []model.IMStaffProfile
-	_ = s.db.WithContext(ctx).Find(&profiles).Error
-	profMap := make(map[string]model.IMStaffProfile, len(profiles))
-	for _, p := range profiles {
-		profMap[p.StaffID] = p
+	var counts []struct {
+		StaffID     string
+		ActiveCount int
 	}
-
-	type loadRow struct {
-		StaffID     string `gorm:"column:staff_id"`
-		ActiveCount int    `gorm:"column:active_count"`
+	err = activeStaffSessions(db, time.Now()).Where("assigned_staff_id IS NOT NULL").
+		Select("assigned_staff_id AS staff_id, COUNT(*) AS active_count").Group("assigned_staff_id").Scan(&counts).Error
+	if err != nil {
+		return nil, nil, err
 	}
-	var loadRows []loadRow
-	now := time.Now()
-	_ = s.db.WithContext(ctx).Model(&model.IMSession{}).
-		Select("assigned_staff_id AS staff_id, COUNT(*) AS active_count").
-		Where("session_kind = ? AND status = ? AND expires_at > ? AND assigned_staff_id IS NOT NULL AND assigned_staff_id <> '' AND mode IN ?",
-			KindHuman, StatusOpen, now, []string{ModeHumanAgent, ModeQueueing}).
-		Group("assigned_staff_id").
-		Scan(&loadRows).Error
-
-	loads := make(map[string]int, len(loadRows))
-	for _, lr := range loadRows {
-		loads[lr.StaffID] = lr.ActiveCount
+	loads := make(map[string]int, len(counts))
+	for _, row := range counts {
+		loads[row.StaffID] = row.ActiveCount
 	}
-
 	overviews := make([]StaffOverviewDTO, 0, len(users))
 	var candidates []StaffLoadCandidate
-
+	rt := s.getRealtimePort()
 	for _, u := range users {
-		prof, hasProf := profMap[u.UserID]
-		status := StaffStatusAvailable
-		if hasProf {
-			if parsed, ok := parseStaffStatus(prof.Status); ok {
-				status = parsed
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
 		}
-		capVal := DefaultStaffCapacity
-		if hasProf && prof.Capacity > 0 {
-			capVal = prof.Capacity
+		status, ok := parseStaffStatus(u.WorkStatus)
+		if !ok {
+			status = StaffStatusAvailable
 		}
-		prioVal := DefaultStaffPriority
-		if hasProf {
-			prioVal = prof.Priority
-		}
-		skillGroup := ""
-		if hasProf {
-			skillGroup = strings.TrimSpace(prof.SkillGroup)
-		}
-
-		displayName := strings.TrimSpace(u.Nickname)
-		if displayName == "" {
-			displayName = u.Email
-		}
-
-		isOnline := s.isStaffOnline(ctx, u.UserID)
-		active := loads[u.UserID]
-		assignable := isOnline && status == StaffStatusAvailable && active < capVal
-
+		name := displayName(u.AdminUser)
+		online := s.isStaffOnline(ctx, rt, u.UserID)
+		count := loads[u.UserID]
+		assignable := online && status == StaffStatusAvailable && count < u.Capacity
 		overviews = append(overviews, StaffOverviewDTO{
-			StaffID:     u.UserID,
-			Nickname:    displayName,
-			Email:       u.Email,
-			Status:      status,
-			Online:      isOnline,
-			ActiveCount: active,
-			Capacity:    capVal,
-			Assignable:  assignable,
+			StaffID: u.UserID, Nickname: name, Email: u.Email, Status: status, Online: online,
+			ActiveCount: count, Capacity: u.Capacity, Assignable: assignable,
 		})
-
 		if assignable {
 			candidates = append(candidates, StaffLoadCandidate{
-				StaffID:     u.UserID,
-				DisplayName: displayName,
-				ActiveCount: active,
-				Capacity:    capVal,
-				Priority:    prioVal,
-				SkillGroup:  skillGroup,
+				StaffID: u.UserID, DisplayName: name, ActiveCount: count, Capacity: u.Capacity,
+				Priority: u.Priority, SkillGroup: strings.TrimSpace(u.SkillGroup),
 			})
 		}
 	}
 	return overviews, candidates, nil
 }
 
-func (s *StaffService) isStaffOnline(ctx context.Context, staffID string) bool {
-	if rt := s.getRealtimePort(); rt != nil {
+func (s *StaffService) isStaffOnline(ctx context.Context, rt port.RealtimePort, staffID string) bool {
+	if rt != nil {
 		return rt.IsStaffOnline(ctx, staffID)
 	}
 	if s.rdb == nil {
 		return false
 	}
-	actKey := "im:route:actor:STAFF:" + staffID
-	sids, err := s.rdb.SMembers(ctx, actKey).Result()
-	if err != nil || len(sids) == 0 {
+	ids, err := s.rdb.SMembers(ctx, "im:route:actor:STAFF:"+staffID).Result()
+	if err != nil || len(ids) == 0 {
 		return false
 	}
-	for _, sid := range sids {
-		raw, err := s.rdb.Get(ctx, "im:route:session:"+sid).Result()
-		if err == nil && raw != "" {
-			var rec struct {
-				ActorType string `json:"actor_type"`
-				ActorID   string `json:"actor_id"`
-			}
-			if json.Unmarshal([]byte(raw), &rec) == nil && rec.ActorType == port.ActorStaff && rec.ActorID == staffID {
-				return true
-			}
+	for i := range ids {
+		ids[i] = "im:route:session:" + ids[i]
+	}
+	routes, err := s.rdb.MGet(ctx, ids...).Result()
+	if err != nil {
+		return false
+	}
+	for _, v := range routes {
+		raw, ok := v.(string)
+		if !ok {
+			continue
 		}
-		_ = s.rdb.SRem(ctx, actKey, sid).Err()
+		var route struct {
+			ActorType string `json:"actor_type"`
+			ActorID   string `json:"actor_id"`
+		}
+		if json.Unmarshal([]byte(raw), &route) == nil && route.ActorType == port.ActorStaff && route.ActorID == staffID {
+			return true
+		}
 	}
 	return false
 }
@@ -348,31 +343,5 @@ func parseStaffStatus(raw string) (string, bool) {
 		return StaffStatusOffline, true
 	default:
 		return "", false
-	}
-}
-
-func toStaffConfigDTO(u model.AdminUser, prof model.IMStaffProfile, hasProf bool) StaffConfigDTO {
-	name := strings.TrimSpace(u.Nickname)
-	if name == "" {
-		name = u.Email
-	}
-	prio := DefaultStaffPriority
-	capVal := DefaultStaffCapacity
-	group := ""
-	if hasProf {
-		prio = prof.Priority
-		if prof.Capacity > 0 {
-			capVal = prof.Capacity
-		}
-		group = prof.SkillGroup
-	}
-	return StaffConfigDTO{
-		StaffID:    u.UserID,
-		Nickname:   name,
-		Email:      u.Email,
-		Priority:   prio,
-		Capacity:   capVal,
-		SkillGroup: group,
-		Enabled:    u.Status == 1,
 	}
 }
