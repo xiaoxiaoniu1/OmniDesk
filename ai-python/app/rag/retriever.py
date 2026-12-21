@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
-from dataclasses import dataclass, field
 import json
 import logging
+import math
 import re
 import time
+from collections.abc import Awaitable, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+from psycopg import Error as PsycopgError
 
 from app.agent.prompts import DEFAULT_PROMPTS
 from app.clients.bge_models import BgeModelsClient
@@ -101,36 +104,20 @@ def merge_branches_rrf(branches: Sequence[Sequence[RetrievedHit]]) -> list[Retri
     if len(non_empty) == 1:
         return list(non_empty[0])
 
-    merged: dict[str, tuple[RetrievedHit, float]] = {}
+    merged: dict[str, RetrievedHit] = {}
     for branch in non_empty:
         seen_ids: set[str] = set()
-        rank = 0
+        seen_texts: set[str] = set()
         for hit in branch:
-            if not hit.doc_id or not hit.snippet or hit.doc_id in seen_ids:
+            text = _WS_RE.sub(" ", hit.snippet).strip()
+            if not hit.doc_id or not text or hit.doc_id in seen_ids or text in seen_texts:
                 continue
             seen_ids.add(hit.doc_id)
-            rank += 1
-            rrf_delta = 1.0 / (1.0 + rank)
-            norm_key = _WS_RE.sub(" ", hit.snippet).strip()
-            existing = merged.get(norm_key)
-            if existing is None:
-                merged[norm_key] = (hit, rrf_delta)
-            else:
-                merged[norm_key] = (existing[0], existing[1] + rrf_delta)
-
-    ranked = [
-        RetrievedHit(
-            doc_id=hit.doc_id,
-            title=hit.title,
-            url=hit.url,
-            product=hit.product,
-            snippet=hit.snippet,
-            score=score,
-        )
-        for hit, score in merged.values()
-    ]
-    ranked.sort(key=lambda h: (-h.score, h.doc_id))
-    return ranked
+            seen_texts.add(text)
+            if text not in merged:
+                merged[text] = replace(hit, score=0.0)
+            merged[text].score += 1.0 / (1 + len(seen_ids))
+    return sorted(merged.values(), key=lambda hit: (-hit.score, hit.doc_id))
 
 
 def cover_multiple_products(
@@ -139,6 +126,8 @@ def cover_multiple_products(
     top_k: int,
 ) -> list[RetrievedHit]:
     """Ensure top-1 coverage for each explicitly mentioned product before filling remaining `top_k` slots."""
+    if top_k <= 0:
+        return []
     if len(requested_products) <= 1 or len(ranked_hits) <= top_k:
         return list(ranked_hits[:top_k])
     covered: set[str] = set()
@@ -165,48 +154,78 @@ def serialize_retrieved_contexts(hits: Sequence[RetrievedHit]) -> str:
             "title": h.title,
             "sourceUrl": h.url,
             "text": h.snippet,
-            "score": round(float(h.score), 6),
+            "score": round(h.score, 6) if math.isfinite(h.score) else 0.0,
         }
         for h in hits
     ]
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _faq_candidate(raw: object) -> FaqCandidateInput:
+    if isinstance(raw, FaqCandidateInput):
+        return raw
+
+    def get(key: str) -> object:
+        return raw.get(key) if isinstance(raw, dict) else getattr(raw, key, None)
+
+    def text(key: str) -> str:
+        value = get(key)
+        return value if isinstance(value, str) else ""
+
+    score = get("score")
+    return FaqCandidateInput(
+        faq_id=text("faq_id"), question=text("question"), product=text("product"),
+        answer_short=text("answer_short"), answer_detail=text("answer_detail"),
+        source_url=text("source_url"), source_article=text("source_article"),
+        score=float(score) if isinstance(score, (float, int)) and math.isfinite(score) else 0.0,
+    )
+
+
 def coerce_faq_candidates(raw_candidates: Sequence[Any] | None) -> list[FaqCandidateInput]:
-    """Convert protobuf `FaqBridgeCandidate` objects or dicts into `FaqCandidateInput`."""
-    if not raw_candidates:
-        return []
-    items: list[FaqCandidateInput] = []
-    for raw in raw_candidates:
-        if isinstance(raw, FaqCandidateInput):
-            items.append(raw)
-        elif isinstance(raw, dict):
-            items.append(
-                FaqCandidateInput(
-                    faq_id=str(raw.get("faq_id") or ""),
-                    product=str(raw.get("product") or ""),
-                    question=str(raw.get("question") or ""),
-                    answer_short=str(raw.get("answer_short") or ""),
-                    answer_detail=str(raw.get("answer_detail") or ""),
-                    source_url=str(raw.get("source_url") or ""),
-                    source_article=str(raw.get("source_article") or ""),
-                    score=float(raw.get("score") or 0.0),
-                )
-            )
-        else:
-            items.append(
-                FaqCandidateInput(
-                    faq_id=str(getattr(raw, "faq_id", "") or ""),
-                    product=str(getattr(raw, "product", "") or ""),
-                    question=str(getattr(raw, "question", "") or ""),
-                    answer_short=str(getattr(raw, "answer_short", "") or ""),
-                    answer_detail=str(getattr(raw, "answer_detail", "") or ""),
-                    source_url=str(getattr(raw, "source_url", "") or ""),
-                    source_article=str(getattr(raw, "source_article", "") or ""),
-                    score=float(getattr(raw, "score", 0.0) or 0.0),
-                )
-            )
-    return items
+    """Normalize protobuf or dict input without stringifying nested objects."""
+    return [_faq_candidate(raw) for raw in raw_candidates or ()]
+
+
+@dataclass(slots=True)
+class _QueryPlan:
+    strategy: str
+    queries: list[str]
+    hyde_passage: str = ""
+
+
+def _outcome(
+    hits: Sequence[RetrievedHit], plan: _QueryPlan, started: float, signature: str,
+    *, failed: bool = False, status: str = "NOT_APPLICABLE", rerank_ms: int = 0,
+) -> RetrievalOutcome:
+    final = [replace(hit, doc_id=normalize_source_doc_id(hit.doc_id)) for hit in hits]
+    return RetrievalOutcome(
+        hits=final,
+        rewritten_queries=plan.queries,
+        rerank_status=status,
+        elapsed_ms=int((time.perf_counter() - started) * 1000),
+        rerank_ms=rerank_ms,
+        index_signature=signature,
+        retrieved_contexts_json=serialize_retrieved_contexts(final),
+        faq_bridged=any(h.doc_id.startswith("faq:") for h in final),
+        unavailable=failed and not final,
+        effective_strategy=plan.strategy,
+    )
+
+
+def _product_scope(query: str, products: set[str]) -> str | None:
+    explicit = {p for p in products if p and p in query}
+    matches = explicit or {p for p in products if p.startswith("飞书") and len(p) > 2 and p[2:] in query}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+async def _recall_branch(
+    name: str, request: Awaitable[list[ChildScoreHit]],
+) -> list[ChildScoreHit] | None:
+    try:
+        return await request
+    except (PsycopgError, OSError, RuntimeError) as exc:
+        logger.warning("Recall branch unavailable", extra={"branch": name, "error_type": type(exc).__name__})
+        return None
 
 
 class KnowledgeRetriever:
@@ -260,13 +279,10 @@ class KnowledgeRetriever:
             if outcome.ok and outcome.text:
                 parsed = parse_json_object_loose(outcome.text)
                 if parsed:
-                    primary = str(parsed.get("query") or "").strip()
-                    alt = str(parsed.get("alternative") or "").strip() if parsed.get("alternative") else ""
-                    queries: list[str] = []
-                    if primary:
-                        queries.append(primary[:120])
-                    if alt and alt != primary:
-                        queries.append(alt[:120])
+                    queries = list(dict.fromkeys(
+                        value.strip()[:120] for key in ("query", "alternative")
+                        if isinstance((value := parsed.get(key)), str) and value.strip()
+                    ))
                     if queries:
                         return queries
 
@@ -293,96 +309,67 @@ class KnowledgeRetriever:
         )
         return outcome.text.strip() if outcome.ok and outcome.text else ""
 
-    async def _infer_product_scope(self, scope_text: str) -> str | None:
-        if not scope_text:
-            return None
-        known = await self.pg_store.list_products()
-        if not known:
-            return None
-        explicit = [p for p in known if p in scope_text]
-        if len(explicit) == 1:
-            return explicit[0]
-        if len(explicit) > 1:
-            return None
-        short_matched = [
-            p for p in known if p.startswith("飞书") and len(p) > 2 and p[2:] in scope_text
-        ]
-        return short_matched[0] if len(short_matched) == 1 else None
+    async def _plan(
+        self, query: str, previous: str, strategy: str, step_back: str, rewrite: bool,
+        prompts: dict[str, str],
+    ) -> _QueryPlan:
+        if strategy == "STEP_BACK" and step_back and step_back != query:
+            return _QueryPlan(strategy, [query, step_back])
+        if strategy == "HYDE":
+            passage = await self._generate_hyde_passage(query, prompts.get("HYDE_GENERATE"))
+            return _QueryPlan(strategy if passage else "DIRECT", [query], passage)
+        if rewrite:
+            queries = await self.rewrite_queries(query, previous, rewrite_prompt=prompts.get("QUERY_REWRITE"))
+            return _QueryPlan("DIRECT", queries or [query])
+        return _QueryPlan("DIRECT", [query])
 
     async def _recall_single_query(
-        self,
-        query_text: str,
-        scoped_product: str | None,
-        limit: int,
+        self, query_text: str, scoped_product: str | None, limit: int,
     ) -> tuple[list[RetrievedHit], bool]:
-        """Embed a single query, run dense + sparse PGVector recall, fuse child scores, and fetch parent chunks."""
         emb = await self.bge_client.embed_one(query_text)
         if emb is None:
             return [], True
-
+        # A failed route is distinct from a successful empty list. Either route can recover a parent.
+        async with asyncio.TaskGroup() as group:
+            dense = group.create_task(_recall_branch(
+                "dense", self.pg_store.search_dense(emb.dense, product=scoped_product),
+            ))
+            sparse = group.create_task(_recall_branch(
+                "sparse", self.pg_store.search_sparse(emb.sparse, product=scoped_product),
+            )) if emb.sparse else None
+        dense_hits = dense.result()
+        sparse_hits = sparse.result() if sparse else []
+        failed = dense_hits is None or sparse_hits is None
+        cfg = self.config
+        fused = fuse_child_scores(
+            dense_hits or [], sparse_hits or [], dense_weight=cfg.rag_dense_weight,
+            sparse_weight=cfg.rag_sparse_weight, sparse_norm_floor=cfg.rag_sparse_norm_floor,
+            second_child_bonus=cfg.rag_second_child_bonus,
+        )[:limit * 2]
+        if not fused:
+            return [], failed
         try:
-            dense_task = self.pg_store.search_dense(emb.dense, product=scoped_product)
-            sparse_task = (
-                self.pg_store.search_sparse(emb.sparse, product=scoped_product)
-                if emb.sparse
-                else asyncio.sleep(0, result=[])
-            )
-            dense_hits, sparse_res = await asyncio.gather(dense_task, sparse_task, return_exceptions=True)
-            if isinstance(dense_hits, BaseException):
-                if isinstance(dense_hits, asyncio.CancelledError):
-                    raise dense_hits
-                logger.warning("PGVector dense recall failed errorType=%s", type(dense_hits).__name__)
-                return [], True
-            sparse_hits: list[ChildScoreHit] = []
-            if isinstance(sparse_res, BaseException):
-                if isinstance(sparse_res, asyncio.CancelledError):
-                    raise sparse_res
-                logger.warning("PGVector sparse recall degraded to dense-only errorType=%s", type(sparse_res).__name__)
-            else:
-                sparse_hits = list(sparse_res)
-
-            if not dense_hits and not sparse_hits:
-                return [], False
-
-            fused_parents = fuse_child_scores(
-                dense_hits,
-                sparse_hits,
-                dense_weight=self.config.rag_dense_weight,
-                sparse_weight=self.config.rag_sparse_weight,
-                sparse_norm_floor=self.config.rag_sparse_norm_floor,
-                second_child_bonus=self.config.rag_second_child_bonus,
-            )
-            target_pids = [p.parent_id for p in fused_parents[: max(limit * 2, limit)]]
-            parent_map = await self.pg_store.find_parents_by_ids(target_pids)
-
-            hits: list[RetrievedHit] = []
-            seen_texts: set[str] = set()
-            for cand in fused_parents:
-                record = parent_map.get(cand.parent_id)
-                if record is None:
-                    continue
-                norm_content = _WS_RE.sub(" ", record.content).strip()
-                if not norm_content or norm_content in seen_texts:
-                    continue
-                seen_texts.add(norm_content)
-                hits.append(
-                    RetrievedHit(
-                        doc_id=record.parent_id,
-                        title=record.title,
-                        url=record.source_url,
-                        product=record.product,
-                        snippet=record.content,
-                        score=cand.score,
-                    )
-                )
-                if len(hits) >= limit:
-                    break
-            return hits, False
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("PGVector single-query recall failed errorType=%s", type(exc).__name__)
+            parents = await self.pg_store.find_parents_by_ids([item.parent_id for item in fused])
+        except (PsycopgError, OSError, RuntimeError) as exc:
+            logger.warning("Parent lookup failed", extra={"error_type": type(exc).__name__})
             return [], True
+
+        hits: list[RetrievedHit] = []
+        seen: set[str] = set()
+        for item in fused:
+            parent = parents.get(item.parent_id)
+            if parent is None:
+                continue
+            normalized = _WS_RE.sub(" ", parent.content).strip()
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            hits.append(RetrievedHit(
+                parent.parent_id, parent.title, parent.source_url, parent.product, parent.content, item.score,
+            ))
+            if len(hits) >= limit:
+                break
+        return hits, failed
 
     @staticmethod
     def _build_faq_hits(
@@ -401,17 +388,39 @@ class KnowledgeRetriever:
                 continue
             hits.append(
                 RetrievedHit(
-                    doc_id=f"faq:{item.faq_id}",
+                    doc_id="faq:" + item.faq_id.removeprefix("faq:"),
                     title=item.question or item.source_article or item.faq_id,
                     url=item.source_url or "",
                     product=item.product or "",
                     snippet=body,
-                    score=float(item.score or 0.0),
+                    score=item.score if math.isfinite(item.score) else 0.0,
                 )
             )
             if len(hits) >= limit:
                 break
         return hits
+
+    async def _rerank(
+        self, query: str, candidates: list[RetrievedHit], limit: int,
+    ) -> tuple[list[RetrievedHit], str, int]:
+        requested = {
+            hit.product for hit in candidates if hit.product and _product_scope(query, {hit.product})
+        }
+        start = time.perf_counter()
+        ranked = await self.bge_client.rerank(
+            query, [hit.snippet for hit in candidates],
+            top_n=len(candidates) if len(requested) > 1 else limit,
+        )
+        elapsed = int((time.perf_counter() - start) * 1000)
+        ordered: list[RetrievedHit] = []
+        used: set[int] = set()
+        for row in ranked or ():
+            if row.index in used or not 0 <= row.index < len(candidates) or not math.isfinite(row.relevance_score):
+                continue
+            used.add(row.index)
+            ordered.append(replace(candidates[row.index], score=row.relevance_score))
+        selected = cover_multiple_products(ordered or candidates, requested, limit)
+        return selected, "OK" if ordered else "FALLBACK", elapsed
 
     async def search(
         self,
@@ -428,225 +437,71 @@ class KnowledgeRetriever:
         system_prompts: dict[str, str] | None = None,
         enable_rewrite: bool = True,
     ) -> RetrievalOutcome:
-        """Execute full hybrid search (rewrite/strategy + PGVector recall + FAQ bridge + BGE rerank)."""
         started = time.perf_counter()
-        clean_query = (query or "").strip()
-        if not clean_query:
+        query = query.strip()
+        if not query:
             return RetrievalOutcome()
+        limit = max(1, top_k or self.config.rag_top_k)
+        scope = scope.strip().upper()
+        strategy = strategy.strip().upper()
+        if strategy not in {"DECOMPOSE", "STEP_BACK", "HYDE"}:
+            strategy = "DIRECT"
 
-        eff_top_k = max(1, int(top_k or self.config.rag_top_k))
-        norm_scope = (scope or "ALL").strip().upper()
-        norm_strategy = (strategy or "DIRECT").strip().upper()
-        if norm_strategy not in ("DIRECT", "DECOMPOSE", "STEP_BACK", "HYDE"):
-            norm_strategy = "DIRECT"
+        async with asyncio.TaskGroup() as group:
+            products_task = group.create_task(self.pg_store.list_products())
+            signature_task = group.create_task(self.pg_store.get_active_signature())
+        known = products_task.result()
+        explicit = product.strip() or None
+        if known and explicit not in known:
+            explicit = None
+        signature = signature_task.result() or self.pg_store.current_target_signature(self.bge_client)
+        faqs = [] if scope == "DOC_ONLY" else coerce_faq_candidates(faq_candidates)
+        if scope == "FAQ_ONLY":
+            hits = self._build_faq_hits(faqs, explicit, limit)
+            return _outcome(hits, _QueryPlan(strategy, [query]), started, signature)
 
-        explicit_prod = (product or "").strip() or None
-        if explicit_prod is not None:
-            known_products = await self.pg_store.list_products()
-            if known_products and explicit_prod not in known_products:
-                # Guard against invalid hallucinated product filter causing silent 0 hits
-                explicit_prod = None
-
-        scoped_prod = explicit_prod or await self._infer_product_scope(clean_query)
-        coerced_faqs = coerce_faq_candidates(faq_candidates)
-        include_faq = norm_scope != "DOC_ONLY" and bool(coerced_faqs)
-
-        index_sig = (await self.pg_store.get_active_signature()) or self.pg_store.current_target_signature(
-            self.bge_client
-        )
-
-        # Pure FAQ_ONLY shortcut
-        if norm_scope == "FAQ_ONLY":
-            faq_only_hits = self._build_faq_hits(coerced_faqs, explicit_prod, limit=eff_top_k)
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            return RetrievalOutcome(
-                hits=faq_only_hits,
-                rewritten_queries=[clean_query],
-                rerank_status="NOT_APPLICABLE",
-                elapsed_ms=elapsed_ms,
-                rerank_ms=0,
-                index_signature=index_sig,
-                retrieved_contexts_json=serialize_retrieved_contexts(faq_only_hits),
-                faq_bridged=bool(faq_only_hits),
-                unavailable=False,
-                effective_strategy=norm_strategy,
-            )
-
-        # Handle DECOMPOSE multi-subquery fan-out
-        if norm_strategy == "DECOMPOSE" and sub_queries:
-            valid_subs = [s.strip() for s in sub_queries if s and s.strip()][:3]
-            if len(valid_subs) >= 2:
-                sub_outcomes = await asyncio.gather(
-                    *(
-                        self.search(
-                            sub_q,
-                            product=explicit_prod or "",
-                            top_k=eff_top_k,
-                            faq_candidates=coerced_faqs if include_faq else None,
-                            strategy="DIRECT",
-                            scope=norm_scope,
-                            enable_rewrite=False,
-                        )
-                        for sub_q in valid_subs
-                    )
+        if strategy == "DECOMPOSE":
+            parts = list(dict.fromkeys(q.strip() for q in sub_queries or () if q and q.strip()))[:3]
+            if len(parts) > 1:
+                async with asyncio.TaskGroup() as group:
+                    tasks = [
+                        group.create_task(self.search(
+                            q, product=explicit or "", top_k=limit, faq_candidates=faqs,
+                            scope=scope, enable_rewrite=False,
+                        ))
+                        for q in parts
+                    ]
+                results = [task.result() for task in tasks]
+                merged = merge_branches_rrf([result.hits for result in results])
+                statuses = {result.rerank_status for result in results}
+                status = next((s for s in ("OK", "FALLBACK") if s in statuses), "NOT_APPLICABLE")
+                return _outcome(
+                    merged[:limit], _QueryPlan(strategy, parts), started, signature,
+                    status=status, rerank_ms=max(result.rerank_ms for result in results),
+                    failed=all(result.unavailable for result in results),
                 )
-                merged_sub = merge_branches_rrf([o.hits for o in sub_outcomes])[: max(4, eff_top_k + 2)]
-                final_sub = [
-                    RetrievedHit(
-                        doc_id=normalize_source_doc_id(h.doc_id),
-                        title=h.title,
-                        url=h.url,
-                        product=h.product,
-                        snippet=h.snippet,
-                        score=h.score,
-                    )
-                    for h in merged_sub
-                ]
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                max_rerank_ms = max((o.rerank_ms for o in sub_outcomes), default=0)
-                last_status = next((o.rerank_status for o in sub_outcomes if o.rerank_status == "OK"), "NOT_APPLICABLE")
-                all_unavail = (not final_sub) and all(o.unavailable for o in sub_outcomes)
-                return RetrievalOutcome(
-                    hits=final_sub,
-                    rewritten_queries=valid_subs,
-                    rerank_status=last_status,
-                    elapsed_ms=elapsed_ms,
-                    rerank_ms=max_rerank_ms,
-                    index_signature=index_sig,
-                    retrieved_contexts_json=serialize_retrieved_contexts(final_sub),
-                    faq_bridged=any(h.doc_id.startswith("faq:") for h in final_sub),
-                    unavailable=all_unavail,
-                    effective_strategy="DECOMPOSE",
-                )
-            norm_strategy = "DIRECT"
 
-        # Determine recall queries for DIRECT / STEP_BACK / HYDE
-        prompts = system_prompts or {}
-        recorded_queries: list[str]
-        recall_queries: list[str]
-        if norm_strategy == "STEP_BACK" and step_back_query and step_back_query.strip() and step_back_query.strip() != clean_query:
-            sb_q = step_back_query.strip()
-            recall_queries = [clean_query, sb_q]
-            recorded_queries = [clean_query, sb_q]
-        elif norm_strategy == "HYDE":
-            hyde_doc = await self._generate_hyde_passage(clean_query, prompts.get("HYDE_GENERATE"))
-            if hyde_doc:
-                # HyDE golden rule: hyde_doc is ONLY used for recall, NEVER recorded as evidence or rerank query!
-                recall_queries = [clean_query, hyde_doc]
-                recorded_queries = [clean_query]
-            else:
-                norm_strategy = "DIRECT"
-                recall_queries = [clean_query]
-                recorded_queries = [clean_query]
-        elif enable_rewrite:
-            rewritten = await self.rewrite_queries(
-                clean_query,
-                previous_question=previous_question,
-                rewrite_prompt=prompts.get("QUERY_REWRITE"),
-            )
-            recall_queries = rewritten if rewritten else [clean_query]
-            recorded_queries = list(recall_queries)
-        else:
-            recall_queries = [clean_query]
-            recorded_queries = [clean_query]
-
-        # Run hybrid PGVector recall across recall_queries concurrently
-        cand_limit = max(eff_top_k, self.config.rag_candidate_top_k)
-        recall_results = await asyncio.gather(
-            *(self._recall_single_query(rq, scoped_prod, cand_limit) for rq in recall_queries)
+        plan = await self._plan(
+            query, previous_question, strategy, step_back_query.strip(), enable_rewrite, system_prompts or {},
         )
-        doc_branches = [hits for hits, _ in recall_results]
-        any_failed = any(failed for _, failed in recall_results)
-
-        faq_hits = self._build_faq_hits(coerced_faqs, scoped_prod, limit=3) if include_faq else []
-        merged_candidates = merge_branches_rrf([*doc_branches, faq_hits])
-        if scoped_prod:
-            merged_candidates = [h for h in merged_candidates if not h.product or h.product == scoped_prod]
-        merged_candidates = merged_candidates[: self.config.rag_rerank_max_candidates]
-
-        if not merged_candidates:
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            return RetrievalOutcome(
-                hits=[],
-                rewritten_queries=recorded_queries,
-                rerank_status="NOT_APPLICABLE",
-                elapsed_ms=elapsed_ms,
-                rerank_ms=0,
-                index_signature=index_sig,
-                retrieved_contexts_json="[]",
-                faq_bridged=False,
-                unavailable=any_failed,
-                effective_strategy=norm_strategy,
-            )
-
-        # Multi-product check on user's original question
-        requested_products = {
-            h.product
-            for h in merged_candidates
-            if h.product
-            and (
-                h.product in clean_query
-                or (h.product.startswith("飞书") and len(h.product) > 2 and h.product[2:] in clean_query)
-            )
-        }
-        multi_product = len(requested_products) > 1
-
-        # Rerank via :18080/v1/rerank anchored strictly to the real user query (`clean_query`)
-        rerank_started = time.perf_counter()
-        rerank_top_n = len(merged_candidates) if multi_product else eff_top_k
-        reranked = await self.bge_client.rerank(
-            clean_query,
-            [c.snippet for c in merged_candidates],
-            top_n=rerank_top_n,
-        )
-        rerank_ms = int((time.perf_counter() - rerank_started) * 1000)
-
-        if reranked is not None and len(reranked) > 0:
-            rerank_status = "OK"
-            ordered_hits = [
-                RetrievedHit(
-                    doc_id=merged_candidates[r.index].doc_id,
-                    title=merged_candidates[r.index].title,
-                    url=merged_candidates[r.index].url,
-                    product=merged_candidates[r.index].product,
-                    snippet=merged_candidates[r.index].snippet,
-                    score=r.relevance_score,
-                )
-                for r in reranked
+        scoped = explicit or _product_scope(query, known)
+        candidate_limit = max(limit, self.config.rag_candidate_top_k)
+        # Only the retriever sees the hypothetical passage. Never rank or cite it as evidence.
+        recall_queries = [*plan.queries]
+        if plan.hyde_passage:
+            recall_queries.append(plan.hyde_passage)
+        async with asyncio.TaskGroup() as group:
+            recalls = [
+                group.create_task(self._recall_single_query(q, scoped, candidate_limit))
+                for q in recall_queries
             ]
-        else:
-            # Graceful degradation: preserve hybrid score fusion ranking when reranker is offline!
-            rerank_status = "FALLBACK"
-            ordered_hits = list(merged_candidates)
-
-        selected = (
-            cover_multiple_products(ordered_hits, requested_products, eff_top_k)
-            if multi_product
-            else ordered_hits[:eff_top_k]
-        )
-        final_hits = [
-            RetrievedHit(
-                doc_id=normalize_source_doc_id(h.doc_id),
-                title=h.title,
-                url=h.url,
-                product=h.product,
-                snippet=h.snippet,
-                score=h.score,
-            )
-            for h in selected[:eff_top_k]
-        ]
-        faq_bridged = any(h.doc_id.startswith("faq:") for h in final_hits)
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-
-        return RetrievalOutcome(
-            hits=final_hits,
-            rewritten_queries=recorded_queries,
-            rerank_status=rerank_status,
-            elapsed_ms=elapsed_ms,
-            rerank_ms=rerank_ms,
-            index_signature=index_sig,
-            retrieved_contexts_json=serialize_retrieved_contexts(final_hits),
-            faq_bridged=faq_bridged,
-            unavailable=False,
-            effective_strategy=norm_strategy,
-        )
+        branches = [task.result() for task in recalls]
+        faq_hits = self._build_faq_hits(faqs, scoped)
+        candidates = merge_branches_rrf([*(hits for hits, _ in branches), faq_hits])
+        if scoped:
+            candidates = [hit for hit in candidates if not hit.product or hit.product == scoped]
+        candidates = candidates[:self.config.rag_rerank_max_candidates]
+        if not candidates:
+            return _outcome([], plan, started, signature, failed=any(failed for _, failed in branches))
+        selected, status, elapsed = await self._rerank(query, candidates, limit)
+        return _outcome(selected, plan, started, signature, status=status, rerank_ms=elapsed)

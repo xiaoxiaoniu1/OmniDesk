@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import logging
 import os
 import signal
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
 
 import grpc
 
@@ -27,7 +28,7 @@ from omnidesk.ai.v1 import ai_engine_pb2_grpc
 logger = logging.getLogger("omnidesk.main")
 
 
-@dataclass
+@dataclass(slots=True)
 class EngineBundle:
     """Container holding all wired runtime services for clean startup & graceful shutdown."""
 
@@ -45,13 +46,11 @@ class EngineBundle:
     servicer: AiEngineServicer
 
     async def close(self) -> None:
-        await asyncio.gather(
-            self.bge_client.close(),
-            self.llm_client.close(),
-            self.go_tools.close(),
-            self.pg_store.close(),
-            return_exceptions=True,
-        )
+        # Drain the indexer before closing any pool it may still be using.
+        async with AsyncExitStack() as stack:
+            for client in (self.bge_client, self.llm_client, self.go_tools, self.pg_store):
+                stack.push_async_callback(client.close)
+            await self.servicer._stop_refresh()
 
 
 def build_engine_bundle(config: AppConfig | None = None) -> EngineBundle:
@@ -102,44 +101,33 @@ def build_engine_bundle(config: AppConfig | None = None) -> EngineBundle:
 
 async def serve(config: AppConfig | None = None) -> None:
     """Start `grpc.aio.server()` and block until SIGINT/SIGTERM triggers graceful shutdown."""
-    bundle = build_engine_bundle(config)
-    server = grpc.aio.server(
-        options=[
+    async with AsyncExitStack() as stack:
+        bundle = build_engine_bundle(config)
+        stack.push_async_callback(bundle.close)
+        server = grpc.aio.server(options=[
             ("grpc.max_send_message_length", 32 * 1024 * 1024),
             ("grpc.max_receive_message_length", 32 * 1024 * 1024),
-        ]
-    )
-    ai_engine_pb2_grpc.add_AiEngineServiceServicer_to_server(bundle.servicer, server)
-    bind_addr = f"{bundle.config.ai_grpc_host}:{bundle.config.ai_grpc_port}"
-    bound_port = server.add_insecure_port(bind_addr)
-    if bound_port == 0:
-        await bundle.close()
-        raise RuntimeError(f"Failed to bind gRPC server on {bind_addr}")
+        ])
+        stack.push_async_callback(server.stop, grace=5.0)
+        ai_engine_pb2_grpc.add_AiEngineServiceServicer_to_server(bundle.servicer, server)
+        bind_addr = f"{bundle.config.ai_grpc_host}:{bundle.config.ai_grpc_port}"
+        port = server.add_insecure_port(bind_addr)
+        if not port:
+            raise RuntimeError(f"Failed to bind gRPC server on {bind_addr}")
 
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
-
-    await server.start()
-    logger.info(
-        "OmniDesk Python AI Engine gRPC listening on %s (chatModel=%s embedModel=%s goTools=%s)",
-        bind_addr,
-        bundle.config.llm_model,
-        bundle.config.rag_embed_model,
-        bundle.config.go_tool_grpc_addr,
-    )
-
-    try:
-        await stop_event.wait()
-    finally:
-        logger.info("Shutting down OmniDesk Python AI Engine gracefully...")
-        await server.stop(grace=5.0)
-        await bundle.close()
-        logger.info("OmniDesk Python AI Engine shutdown complete.")
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except (NotImplementedError, RuntimeError):
+                # Embedders without signal support can cancel the serve task.
+                continue
+            stack.callback(loop.remove_signal_handler, sig)
+        await server.start()
+        logger.info("AI Engine listening on port %d", port)
+        await stop.wait()
+    logger.info("AI Engine shutdown complete")
 
 
 def main() -> None:
@@ -147,6 +135,9 @@ def main() -> None:
         level=os.getenv("AI_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s - %(message)s",
     )
+    # Request URLs can include signed object-store credentials.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     asyncio.run(serve())
 
 

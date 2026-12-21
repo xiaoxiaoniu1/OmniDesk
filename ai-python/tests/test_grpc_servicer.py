@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import grpc
 import pytest
@@ -15,9 +15,10 @@ from app.agent.intent import IntentClassifier, IntentType
 from app.clients.bge_models import EmbeddingResult
 from app.clients.go_tools import GoToolsClient
 from app.clients.llm import ChatStreamPiece, ChatTurnOutcome
-from app.config import load_config
+from app.config import AppConfig, load_config
 from app.eval.ragas_runner import RagasRunner
 from app.grpc_servicer import AiEngineServicer
+from app.main import build_engine_bundle, serve
 from app.rag.kodo_sync import KodoSyncManager
 from app.rag.pgvector_store import IndexStats, PgVectorStore
 from app.rag.retriever import KnowledgeRetriever, RetrievalOutcome, RetrievedHit
@@ -231,12 +232,183 @@ async def test_grpc_stream_agent_reply_respects_client_cancellation_immediately(
 
 
 async def test_main_engine_bundle_wiring_and_graceful_close(tmp_path: Path) -> None:
-    from app.main import build_engine_bundle
-
     cfg = load_config(environ={"KNOWLEDGE_SOURCE_DIR": str(tmp_path)}, load_dotenv_files=False)
     bundle = build_engine_bundle(cfg)
     try:
         assert bundle.servicer is not None
         assert bundle.orchestrator is not None
     finally:
+        await bundle.close()
+
+
+async def test_servicer_save_conflict_and_document_snapshot(tmp_path: Path) -> None:
+    bundle = build_engine_bundle(AppConfig(knowledge_source_dir=tmp_path))
+    context = Mock(spec=grpc.aio.ServicerContext)
+    context.abort.side_effect = grpc.aio.AbortError("aborted")
+    service = bundle.servicer
+    try:
+        req = ai_engine_pb2.SaveKnowledgeDocumentRequest(key="guide.md", content="v1")
+        saved = await service.SaveKnowledgeDocument(req, context)
+        req.expected_etag = saved.etag
+        req.content = "v2"
+        updated = await service.SaveKnowledgeDocument(req, context)
+        req.content = "v3"
+        with pytest.raises(grpc.aio.AbortError):
+            await service.SaveKnowledgeDocument(req, context)
+        assert context.abort.await_args.args[0] == grpc.StatusCode.FAILED_PRECONDITION
+        docs = await service.ListKnowledgeDocuments(ai_engine_pb2.ListKnowledgeDocumentsRequest(), context)
+        assert [d.etag for d in docs.items] == [updated.etag]
+        fetched = await service.GetKnowledgeDocument(ai_engine_pb2.GetKnowledgeDocumentRequest(key=req.key), context)
+        assert fetched == updated and fetched.content == "v2"
+        with pytest.raises(grpc.aio.AbortError):
+            await service.GetKnowledgeDocument(ai_engine_pb2.GetKnowledgeDocumentRequest(key="../private"), context)
+        assert context.abort.await_args.args[0] == grpc.StatusCode.INVALID_ARGUMENT
+    finally:
+        await bundle.close()
+
+
+async def test_backpressure_disconnect_cancels_blocked_producer(tmp_path: Path) -> None:
+    bundle = build_engine_bundle(AppConfig(knowledge_source_dir=tmp_path))
+    stopped = asyncio.Event()
+    produced = 0
+
+    async def run(request, emit) -> None:
+        nonlocal produced
+        try:
+            for seq in range(1, 1001):
+                await emit(ai_engine_pb2.AgentReplyEvent(delta=ai_engine_pb2.StreamDelta(
+                    chunk_seq=seq, cumulative_reasoning="思考", cumulative_text="回答",
+                )))
+                produced += 1
+        finally:
+            stopped.set()
+
+    bundle.servicer.orchestrator = AsyncMock()
+    bundle.servicer.orchestrator.run_stream.side_effect = run
+    context = Mock(spec=grpc.aio.ServicerContext)
+    context.cancelled.return_value = False
+    replies = bundle.servicer.StreamAgentReply(ai_engine_pb2.AgentReplyRequest(), context)
+    try:
+        first = await anext(replies)
+        assert first.delta.chunk_seq == 1 and first.delta.cumulative_reasoning == "思考"
+        await asyncio.sleep(0)
+        assert 0 < produced < 1000
+        context.cancelled.return_value = True
+        context.add_done_callback.call_args.args[0](context)
+        await asyncio.wait_for(stopped.wait(), 1)
+        with pytest.raises(asyncio.CancelledError):
+            await anext(replies)
+    finally:
+        await replies.aclose()
+        await bundle.close()
+
+
+async def test_stream_terminal_event_and_producer_error(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    bundle = build_engine_bundle(AppConfig(knowledge_source_dir=tmp_path))
+    context = Mock(spec=grpc.aio.ServicerContext)
+    context.cancelled.return_value = False
+    context.abort.side_effect = grpc.aio.AbortError("aborted")
+
+    async def run(request, emit) -> None:
+        for seq in range(50):
+            await emit(ai_engine_pb2.AgentReplyEvent(delta=ai_engine_pb2.StreamDelta(chunk_seq=seq)))
+        await emit(ai_engine_pb2.AgentReplyEvent(final=ai_engine_pb2.FinalReplyResult(content="done")))
+
+    agent = AsyncMock()
+    bundle.servicer.orchestrator = agent
+    agent.run_stream.side_effect = run
+    request = ai_engine_pb2.AgentReplyRequest()
+    try:
+        events = [ev async for ev in bundle.servicer.StreamAgentReply(request, context)]
+        assert [ev.delta.chunk_seq for ev in events[:-1]] == list(range(50))
+        assert events[-1].final.content == "done"
+        agent.run_stream.side_effect = RuntimeError("private message")
+        with pytest.raises(grpc.aio.AbortError):
+            await anext(bundle.servicer.StreamAgentReply(request, context))
+        assert context.abort.await_args.args[0] == grpc.StatusCode.INTERNAL
+        assert "private message" not in caplog.text
+    finally:
+        await bundle.close()
+
+
+async def test_refresh_singleflight_observer_cancellation_and_shutdown(tmp_path: Path) -> None:
+    bundle = build_engine_bundle(AppConfig(knowledge_source_dir=tmp_path))
+    service = bundle.servicer
+    await bundle.kodo_sync.save_document(key="guide", content="body")
+    entered, stopped = asyncio.Event(), asyncio.Event()
+
+    async def rebuild(*args, **kwargs) -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    store = AsyncMock()
+    service.pg_store = store
+    store.rebuild_incremental.side_effect = rebuild
+    store.get_active_signature.return_value = "active"
+    ctx = Mock()
+    req = ai_engine_pb2.TriggerKnowledgeRefreshRequest(force_full=True)
+    try:
+        statuses = await asyncio.gather(*(service.TriggerKnowledgeRefresh(req, ctx) for _ in range(15)))
+        statuses[0].status = "changed"
+        assert statuses[1].status == "RUNNING"
+        await asyncio.wait_for(entered.wait(), 2)
+        observer = asyncio.create_task(service.wait_for_refresh())
+        await asyncio.sleep(0)
+        observer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await observer
+        assert not stopped.is_set()
+        store.rebuild_incremental.assert_awaited_once()
+    finally:
+        await bundle.close()
+    assert stopped.is_set()
+    status = await service.GetKnowledgeRefreshStatus(ai_engine_pb2.GetKnowledgeRefreshStatusRequest(), ctx)
+    assert status.status == "FAILED" and status.finished_at and status.error_message == "Refresh cancelled"
+
+
+async def test_startup_failure_closes_server_and_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = AsyncMock()
+    bundle.config = AppConfig()
+    server = Mock()
+    server.stop = AsyncMock()
+    server.add_insecure_port.side_effect = RuntimeError("bind failed")
+    monkeypatch.setattr("app.main.build_engine_bundle", lambda config: bundle)
+    monkeypatch.setattr(grpc.aio, "server", lambda **kwargs: server)
+    with pytest.raises(RuntimeError, match="bind failed"):
+        await serve()
+    server.stop.assert_awaited_once()
+    bundle.close.assert_awaited_once()
+
+
+async def test_disconnect_during_real_agent_turn_reaches_llm(tmp_path: Path) -> None:
+    """Exercise LangGraph cancellation directly, independent of the TCP listener."""
+    bundle = build_engine_bundle(AppConfig(knowledge_source_dir=tmp_path, llm_api_key="test"))
+    context = Mock(spec=grpc.aio.ServicerContext)
+    context.cancelled.return_value = False
+    stopped = asyncio.Event()
+
+    async def stream(messages, *, on_piece, **kwargs):
+        try:
+            await on_piece(ChatStreamPiece(cumulative_reasoning="思考中", cumulative_text="第一段输出"))
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    bundle.llm_client.stream_turn = AsyncMock(side_effect=stream)
+    request = ai_engine_pb2.AgentReplyRequest(conversation_id="c", generation_id="g", user_question="你好")
+    replies = bundle.servicer.StreamAgentReply(request, context)
+    try:
+        first = await asyncio.wait_for(anext(replies), 2)
+        assert first.WhichOneof("payload") == "delta" and first.delta.cumulative_text == "第一段输出"
+        context.cancelled.return_value = True
+        context.add_done_callback.call_args.args[0](context)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(anext(replies), 2)
+        assert stopped.is_set()
+    finally:
+        await replies.aclose()
         await bundle.close()

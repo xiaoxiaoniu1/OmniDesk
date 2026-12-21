@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from datetime import datetime, timezone
 import logging
-from typing import Any
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from datetime import UTC, datetime
 
 import grpc
+import httpx
+from psycopg import Error as PsycopgError
 
 from app import proto_gen as _proto_gen  # noqa: F401
 from app.agent.graph import AgentOrchestrator
@@ -24,7 +27,26 @@ logger = logging.getLogger("omnidesk.grpc_servicer")
 
 
 def _now_utc_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@asynccontextmanager
+async def _document_errors(context: grpc.aio.ServicerContext) -> AsyncIterator[None]:
+    try:
+        yield
+    except KnowledgeETagMismatchError:
+        await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "文档已更新，请重新加载后再保存")
+        raise
+    except FileNotFoundError:
+        await context.abort(grpc.StatusCode.NOT_FOUND, "未找到知识文档")
+        raise
+    except ValueError:
+        await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "文档路径、内容或元数据无效")
+        raise
+    except (OSError, RuntimeError, httpx.HTTPError) as exc:
+        logger.warning("Document operation failed", extra={"error_type": type(exc).__name__})
+        await context.abort(grpc.StatusCode.INTERNAL, "知识文档操作失败")
+        raise
 
 
 class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
@@ -68,15 +90,16 @@ class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
             self.pg_store.get_active_signature(),
         )
         eff_sig = active_sig or self.pg_store.current_target_signature(self.bge_client)
-        details = {
-            "bge_models_online": "true" if bge_health is not None else "false",
-            "pg_index_active": "true" if active_sig is not None else "false",
-            "chat_configured": "true" if self.llm_client.is_chat_configured else "false",
-            "vision_configured": "true" if self.llm_client.is_vision_configured else "false",
-            "judge_configured": "true" if self.ragas_runner.is_judge_configured else "false",
-            "kodo_enabled": "true" if self.kodo_sync.kodo_configured else "false",
-            "llm_candidates": str(self.llm_client.candidate_count),
+        flags = {
+            "bge_models_online": bge_health is not None,
+            "pg_index_active": active_sig is not None,
+            "chat_configured": self.llm_client.is_chat_configured,
+            "vision_configured": self.llm_client.is_vision_configured,
+            "judge_configured": self.ragas_runner.is_judge_configured,
+            "kodo_enabled": self.kodo_sync.kodo_configured,
         }
+        details = {key: "true" if value else "false" for key, value in flags.items()}
+        details["llm_candidates"] = str(self.llm_client.candidate_count)
         return ai_engine_pb2.HealthResponse(
             ok=True,
             status="SERVING",
@@ -93,147 +116,78 @@ class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
         request: ai_engine_pb2.AgentReplyRequest,
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[ai_engine_pb2.AgentReplyEvent]:
-        queue: asyncio.Queue[ai_engine_pb2.AgentReplyEvent | None] = asyncio.Queue()
+        if context.cancelled():
+            raise asyncio.CancelledError
+        # Bound memory for slow readers. A done callback never blocks on a full queue,
+        # even if cancellation arrives before the producer coroutine first runs.
+        queue: asyncio.Queue[ai_engine_pb2.AgentReplyEvent | None] = asyncio.Queue(maxsize=16)
+        producer = asyncio.create_task(self.orchestrator.run_stream(request, queue.put), name="agent-reply")
 
-        async def _produce() -> None:
-            try:
-                await self.orchestrator.run_stream(request, queue.put)
-            except asyncio.CancelledError:
-                raise
-            finally:
-                await queue.put(None)
+        def wake_reader(_: asyncio.Task[None]) -> None:
+            if not queue.full():
+                queue.put_nowait(None)
 
-        producer_task = asyncio.create_task(_produce())
-
-        def _on_rpc_done(_ctx: Any) -> None:
-            if not producer_task.done():
-                producer_task.cancel()
-
-        add_cb = getattr(context, "add_done_callback", None)
-        if callable(add_cb):
-            try:
-                add_cb(_on_rpc_done)
-            except Exception:
-                pass
-
+        producer.add_done_callback(wake_reader)
         try:
-            while True:
-                cancelled_fn = getattr(context, "cancelled", None)
-                if callable(cancelled_fn) and cancelled_fn():
-                    raise asyncio.CancelledError("gRPC stream context cancelled by client")
-
+            context.add_done_callback(lambda _: producer.cancel())
+            while not producer.done() or not queue.empty():
                 event = await queue.get()
+                if context.cancelled():
+                    raise asyncio.CancelledError
                 if event is None:
                     break
                 yield event
-        except asyncio.CancelledError:
-            if not producer_task.done():
-                producer_task.cancel()
-            raise
+            if producer.cancelled():
+                raise asyncio.CancelledError
+            error = producer.exception()
+            if error is not None:
+                logger.error("Agent stream failed", extra={"error_type": type(error).__name__})
+                await context.abort(grpc.StatusCode.INTERNAL, "生成回答失败")
         finally:
-            if not producer_task.done():
-                producer_task.cancel()
-            try:
-                await producer_task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                logger.warning(
-                    "StreamAgentReply background task ended with error errorType=%s",
-                    type(exc).__name__,
-                )
+            if not producer.done():
+                producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
 
     async def ListKnowledgeDocuments(
         self,
         request: ai_engine_pb2.ListKnowledgeDocumentsRequest,
         context: grpc.aio.ServicerContext,
     ) -> ai_engine_pb2.ListKnowledgeDocumentsResponse:
-        limit = request.limit if request.limit > 0 else 20
-        try:
-            items, next_marker, has_more = self.kodo_sync.list_documents(
-                marker=request.marker,
-                limit=limit,
-                prefix=request.prefix,
+        async with _document_errors(context):
+            items, marker, more = await asyncio.to_thread(
+                self.kodo_sync.list_documents, marker=request.marker,
+                limit=request.limit if request.limit > 0 else 20, prefix=request.prefix,
             )
             return ai_engine_pb2.ListKnowledgeDocumentsResponse(
-                items=[
-                    ai_engine_pb2.KnowledgeDocumentSummary(
-                        key=item.key,
-                        doc_id=item.doc_id,
-                        title=item.title,
-                        product=item.product,
-                        size=item.size,
-                        updated_at=item.updated_at,
-                        etag=item.etag,
-                    )
-                    for item in items
-                ],
-                next_marker=next_marker,
-                has_more=has_more,
+                items=[ai_engine_pb2.KnowledgeDocumentSummary(**asdict(item)) for item in items],
+                next_marker=marker, has_more=more,
             )
-        except ValueError as exc:
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
-            raise
 
     async def GetKnowledgeDocument(
         self,
         request: ai_engine_pb2.GetKnowledgeDocumentRequest,
         context: grpc.aio.ServicerContext,
     ) -> ai_engine_pb2.KnowledgeDocumentDetail:
-        try:
-            detail = self.kodo_sync.get_document(request.key)
-            return ai_engine_pb2.KnowledgeDocumentDetail(
-                key=detail.key,
-                doc_id=detail.doc_id,
-                title=detail.title,
-                product=detail.product,
-                source_url=detail.source_url,
-                content=detail.content,
-                size=detail.size,
-                updated_at=detail.updated_at,
-                etag=detail.etag,
-            )
-        except FileNotFoundError as exc:
-            await context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
-            raise
-        except ValueError as exc:
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
-            raise
+        async with _document_errors(context):
+            detail = await asyncio.to_thread(self.kodo_sync.get_document, request.key)
+            return ai_engine_pb2.KnowledgeDocumentDetail(**asdict(detail))
 
     async def SaveKnowledgeDocument(
         self,
         request: ai_engine_pb2.SaveKnowledgeDocumentRequest,
         context: grpc.aio.ServicerContext,
     ) -> ai_engine_pb2.KnowledgeDocumentDetail:
-        try:
+        async with _document_errors(context):
             detail = await self.kodo_sync.save_document(
-                key=request.key,
-                content=request.content,
-                title=request.title,
-                product=request.product,
-                expected_etag=request.expected_etag,
+                key=request.key, content=request.content, title=request.title,
+                product=request.product, expected_etag=request.expected_etag,
             )
-            return ai_engine_pb2.KnowledgeDocumentDetail(
-                key=detail.key,
-                doc_id=detail.doc_id,
-                title=detail.title,
-                product=detail.product,
-                source_url=detail.source_url,
-                content=detail.content,
-                size=detail.size,
-                updated_at=detail.updated_at,
-                etag=detail.etag,
-            )
-        except KnowledgeETagMismatchError as exc:
-            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
-            raise
-        except ValueError as exc:
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
-            raise
-        except Exception as exc:
-            logger.warning("SaveKnowledgeDocument failed key=%s errorType=%s", request.key, type(exc).__name__)
-            await context.abort(grpc.StatusCode.INTERNAL, "文档保存失败")
-            raise
+            return ai_engine_pb2.KnowledgeDocumentDetail(**asdict(detail))
+
+    def _snapshot(self) -> ai_engine_pb2.KnowledgeRefreshStatus:
+        snapshot = ai_engine_pb2.KnowledgeRefreshStatus()
+        snapshot.CopyFrom(self._refresh_status)
+        return snapshot
 
     async def TriggerKnowledgeRefresh(
         self,
@@ -241,112 +195,83 @@ class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
         context: grpc.aio.ServicerContext,
     ) -> ai_engine_pb2.KnowledgeRefreshStatus:
         async with self._refresh_lock:
-            if self._refresh_task is not None and not self._refresh_task.done():
-                return ai_engine_pb2.KnowledgeRefreshStatus(**self._status_dict())
-
-            single_key = (request.key or "").strip()
-            mode = "SINGLE" if single_key else ("FULL" if request.force_full else "INCREMENTAL")
-            self._refresh_status = ai_engine_pb2.KnowledgeRefreshStatus(
-                status="RUNNING",
-                mode=mode,
-                started_at=_now_utc_iso(),
-            )
-            self._refresh_task = asyncio.create_task(
-                self._run_refresh_job(single_key=single_key, force_full=bool(request.force_full), mode=mode)
-            )
-            return ai_engine_pb2.KnowledgeRefreshStatus(**self._status_dict())
+            if self._refresh_task is None or self._refresh_task.done():
+                key = request.key.strip()
+                mode = "SINGLE" if key else ("FULL" if request.force_full else "INCREMENTAL")
+                self._refresh_status = ai_engine_pb2.KnowledgeRefreshStatus(
+                    status="RUNNING", mode=mode, started_at=_now_utc_iso(),
+                )
+                self._refresh_task = asyncio.create_task(
+                    self._run_refresh_job(key, request.force_full, self._refresh_status),
+                    name="knowledge-refresh",
+                )
+            return self._snapshot()
 
     async def wait_for_refresh(self) -> ai_engine_pb2.KnowledgeRefreshStatus:
-        """Await any in-flight background knowledge refresh job (convenient for tests & CLI)."""
+        """One cancelled observer must not cancel the shared refresh job."""
         if self._refresh_task is not None:
-            await self._refresh_task
-        return ai_engine_pb2.KnowledgeRefreshStatus(**self._status_dict())
+            await asyncio.shield(self._refresh_task)
+        return self._snapshot()
 
-    async def _run_refresh_job(self, *, single_key: str, force_full: bool, mode: str) -> None:
-        started_at = self._refresh_status.started_at
+    async def _stop_refresh(self) -> None:
+        async with self._refresh_lock:
+            task = self._refresh_task
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if self._refresh_status.status == "RUNNING":
+                    self._refresh_status.status = "FAILED"
+                    self._refresh_status.error_message = "Refresh cancelled"
+                    self._refresh_status.finished_at = _now_utc_iso()
+
+    async def _run_refresh_job(
+        self, single_key: str, force_full: bool, status: ai_engine_pb2.KnowledgeRefreshStatus,
+    ) -> None:
+        def progress(done: int, total: int) -> None:
+            status.processed_docs = done
+            status.total_docs = total
+
         try:
             if self.kodo_sync.kodo_configured:
                 await self.kodo_sync.sync_from_kodo(single_key=single_key)
-
-            docs = self.kodo_sync.iter_indexable_documents(single_key=single_key)
-            self._refresh_status.total_docs = len(docs)
-
-            def _progress(done_count: int, total_count: int) -> None:
-                self._refresh_status.processed_docs = done_count
-                self._refresh_status.total_docs = total_count
-
+            docs = await asyncio.to_thread(self.kodo_sync.iter_indexable_documents, single_key=single_key)
+            status.total_docs = len(docs)
             if single_key:
                 if not docs:
-                    raise FileNotFoundError(f"Ready Chinese document not found for key={single_key}")
+                    raise FileNotFoundError("No ready document")
                 stats = await self.pg_store.refresh_single_document(docs[0], self.bge_client)
-                processed_docs = 1
             else:
                 stats = await self.pg_store.rebuild_incremental(
-                    docs,
-                    self.bge_client,
-                    force_full=force_full,
-                    on_progress=_progress,
+                    docs, self.bge_client, force_full=force_full, on_progress=progress,
                 )
-                processed_docs = len(docs)
-
-            self._refresh_status = ai_engine_pb2.KnowledgeRefreshStatus(
-                status="SUCCEEDED",
-                mode=mode,
-                total_docs=len(docs),
-                processed_docs=processed_docs,
-                parent_chunks=stats.parent_count,
-                child_chunks=stats.child_count,
-                index_signature=stats.signature,
-                started_at=started_at,
-                finished_at=_now_utc_iso(),
-            )
+            status.processed_docs = len(docs)
+            status.parent_chunks = stats.parent_count
+            status.child_chunks = stats.child_count
+            status.index_signature = stats.signature
+            status.status = "SUCCEEDED"
         except asyncio.CancelledError:
-            self._refresh_status = ai_engine_pb2.KnowledgeRefreshStatus(
-                status="FAILED",
-                mode=mode,
-                error_message="Refresh cancelled",
-                started_at=started_at,
-                finished_at=_now_utc_iso(),
-            )
+            status.status = "FAILED"
+            status.error_message = "Refresh cancelled"
             raise
-        except Exception as exc:
-            logger.warning("Knowledge refresh job failed mode=%s errorType=%s", mode, type(exc).__name__)
-            self._refresh_status = ai_engine_pb2.KnowledgeRefreshStatus(
-                status="FAILED",
-                mode=mode,
-                total_docs=self._refresh_status.total_docs,
-                processed_docs=self._refresh_status.processed_docs,
-                error_message=f"{type(exc).__name__}: {exc}",
-                started_at=started_at,
-                finished_at=_now_utc_iso(),
-            )
-
-    def _status_dict(self) -> dict[str, Any]:
-        s = self._refresh_status
-        return {
-            "status": s.status,
-            "mode": s.mode,
-            "total_docs": s.total_docs,
-            "processed_docs": s.processed_docs,
-            "parent_chunks": s.parent_chunks,
-            "child_chunks": s.child_chunks,
-            "index_signature": s.index_signature,
-            "error_message": s.error_message,
-            "started_at": s.started_at,
-            "finished_at": s.finished_at,
-        }
+        except (OSError, ValueError, RuntimeError, httpx.HTTPError, PsycopgError, KnowledgeETagMismatchError) as exc:
+            status.status = "FAILED"
+            status.error_message = f"Knowledge refresh failed ({type(exc).__name__})"
+            logger.warning("Knowledge refresh failed", extra={"mode": status.mode, "error_type": type(exc).__name__})
+        finally:
+            status.finished_at = _now_utc_iso()
+            if status.status == "RUNNING":
+                status.status = "FAILED"
+                status.error_message = "Unexpected refresh error"
 
     async def GetKnowledgeRefreshStatus(
         self,
         request: ai_engine_pb2.GetKnowledgeRefreshStatusRequest,
         context: grpc.aio.ServicerContext,
     ) -> ai_engine_pb2.KnowledgeRefreshStatus:
-        payload = self._status_dict()
-        if not payload["index_signature"]:
-            active_sig = await self.pg_store.get_active_signature()
-            if active_sig:
-                payload["index_signature"] = active_sig
-        return ai_engine_pb2.KnowledgeRefreshStatus(**payload)
+        snapshot = self._snapshot()
+        if not snapshot.index_signature:
+            snapshot.index_signature = await self.pg_store.get_active_signature() or ""
+        return snapshot
 
     async def SearchKnowledge(
         self,
@@ -365,17 +290,7 @@ class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
             faq_candidates=list(request.faq_candidates),
         )
         return ai_engine_pb2.SearchKnowledgeResponse(
-            hits=[
-                ai_engine_pb2.SourceCitation(
-                    doc_id=h.doc_id,
-                    title=h.title,
-                    url=h.url,
-                    product=h.product,
-                    snippet=h.snippet,
-                    score=h.score,
-                )
-                for h in outcome.hits
-            ],
+            hits=[ai_engine_pb2.SourceCitation(**asdict(hit)) for hit in outcome.hits],
             rewritten_queries=outcome.rewritten_queries,
             rerank_status=outcome.rerank_status,
             elapsed_ms=outcome.elapsed_ms,
@@ -394,9 +309,9 @@ class AiEngineServicer(ai_engine_pb2_grpc.AiEngineServiceServicer):
             raise ValueError("samples must not be empty")
         try:
             return await self.ragas_runner.score_batch(request)
-        except ValueError as exc:
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        except ValueError:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "评测参数无效")
             raise
-        except RuntimeError as exc:
-            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+        except RuntimeError:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "评测服务未就绪")
             raise

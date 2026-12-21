@@ -1,19 +1,24 @@
 """Tests for `app/config.py` and external async clients (`bge_models`, `llm`, `go_tools`)."""
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+import json
 from pathlib import Path
 import types
 from typing import Any
 
+from unittest.mock import AsyncMock, Mock
+
 import grpc
 import httpx
-from openai import APIStatusError
+from openai import APIStatusError, AsyncOpenAI
 import pytest
 
 from app.clients.bge_models import BgeModelsClient
 from app.clients.go_tools import GoToolsClient, build_tool_operation_context
-from app.clients.llm import LLMClient
-from app.config import load_config
+from app.clients.llm import LLMClient, ToolCallAccumulator
+from app.config import AppConfig, load_config
 from omnidesk.tool.v1 import business_tool_pb2, business_tool_pb2_grpc
 
 
@@ -48,8 +53,6 @@ async def test_bge_client_embed_sparse_filtering_rerank_classify_and_offline() -
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/embeddings":
-            import json
-
             payload = json.loads(request.content.decode("utf-8"))
             inputs = payload["input"]
             data = []
@@ -323,3 +326,167 @@ async def test_go_tools_grpc_client_operation_id_and_rpcs() -> None:
     finally:
         await client.close()
         await server.stop(grace=None)
+
+
+def test_config_nonfinite_values_and_secret_repr() -> None:
+    cfg = load_config({
+        "LLM_API_KEY": "sensitive-primary", "LLM_FALLBACK_API_KEYS": "sensitive-backup,sensitive-backup",
+        "QINIU_KODO_SECRET_KEY": "sensitive-object-store", "PG_DSN": "sensitive-db-uri",
+        "LLM_TIMEOUT_SECONDS": "inf", "RAG_DENSE_WEIGHT": "NaN", "RAG_CHILD_OVERLAP_CHARS": "-4",
+        "RAGAS_JUDGE_API_KEY": "$" + "{MISSING}", "RAG_EMBED_BATCH_SIZE": "bad",
+    }, load_dotenv_files=False)
+    assert "sensitive" not in repr(cfg)
+    assert cfg.llm_fallback_api_keys == ["sensitive-backup"]
+    assert not cfg.ragas_judge_api_key
+    assert cfg.rag_child_overlap_chars == 0
+    assert cfg.llm_timeout_seconds == 90.0 and cfg.rag_dense_weight == 0.65
+    assert cfg.rag_embed_batch_size == 32
+
+
+async def test_bge_concurrent_lazy_pool_and_borrowed_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = AsyncMock()
+    pool.request.side_effect = lambda *args, **kwargs: httpx.Response(
+        200, request=httpx.Request("GET", "http://model/health"), json={"status": "ok"},
+    )
+    factory = Mock(return_value=pool)
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    client = BgeModelsClient(AppConfig())
+    factory.assert_not_called()
+    health = await asyncio.gather(*(client.health() for _ in range(20)))
+    assert all(result == {"status": "ok"} for result in health)
+    factory.assert_called_once()
+    await asyncio.gather(client.close(), client.close())
+    pool.aclose.assert_awaited_once()
+    with pytest.raises(RuntimeError):
+        await client.health()
+
+    external = AsyncMock()
+    await BgeModelsClient(AppConfig(), http_client=external).close()
+    external.aclose.assert_not_called()
+
+
+async def test_bge_ingest_retry_order_and_malformed_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = 0
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429)
+        items = json.loads(request.content)["input"]
+        data = [{"index": i, "embedding": [len(text), 1]} for i, text in enumerate(items)]
+        if "invalid" in items:
+            data[0]["embedding"] = ["NaN", 1]
+        if "duplicate" in items:
+            data[1]["index"] = 0
+        return httpx.Response(200, json={"data": data[::-1]})
+
+    cfg = AppConfig(rag_embed_dim=2, rag_embed_batch_size=2)
+    async with httpx.AsyncClient(base_url="http://model", transport=httpx.MockTransport(handle)) as pool:
+        client = BgeModelsClient(cfg, http_client=pool)
+        encoded = await client.embed(["abcd", "a", "ab"], is_ingest=True)
+        assert encoded and [e.dense[0] / e.dense[1] for e in encoded] == pytest.approx([4, 1, 2])
+        assert await client.embed(["invalid"], is_ingest=True) is None
+        assert await client.embed(["duplicate", "value"], is_ingest=True) is None
+        assert attempts == 5
+        sleep.assert_awaited_once()
+
+
+async def test_go_client_one_owned_channel_and_unknown_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    channel = AsyncMock()
+    stub = AsyncMock()
+    stub.CreateWorkOrder.side_effect = TimeoutError("private message")
+    create_channel = Mock(return_value=channel)
+    make_stub = Mock(return_value=stub)
+    monkeypatch.setattr(grpc.aio, "insecure_channel", create_channel)
+    monkeypatch.setattr(business_tool_pb2_grpc, "BusinessToolServiceStub", make_stub)
+    client = GoToolsClient()
+    await asyncio.gather(*(client.query_work_orders(customer_id="c") for _ in range(30)))
+    create_channel.assert_called_once()
+    make_stub.assert_called_once_with(channel)
+    with pytest.raises(ValueError, match="operation_id"):
+        await client.request_human_handoff(ctx=business_tool_pb2.ToolOperationContext())
+    stub.RequestHumanHandoff.assert_not_called()
+    ctx = build_tool_operation_context(agent_task_id="task", step_no=1, tool_call_id="x", tool_name="create")
+    response = await client.create_work_order(ctx=ctx, scene_code="bug.general")
+    assert not response.ok and response.status == "UNKNOWN_RESULT"
+    assert "private message" not in response.observation
+    stub.CreateWorkOrder.assert_awaited_once()
+    assert stub.CreateWorkOrder.await_args.args[0].ctx.operation_id == "task:1:x"
+    await asyncio.gather(client.close(), client.close())
+    channel.close.assert_awaited_once()
+
+
+def test_interleaved_tool_sse_arguments_and_late_ids() -> None:
+    calls = ToolCallAccumulator()
+    calls.absorb([{"index": 1, "function": {"name": "second", "arguments": '{"a":'}}])
+    calls.absorb([{"index": 0, "id": "x", "function": {"name": "first", "arguments": "{"}}])
+    calls.absorb([{"index": 1, "id": "y", "function": {"arguments": "2}"}}])
+    calls.absorb([{"id": "x", "function": {"arguments": '{"b":1}'}}])
+    assert [(c.id, c.name, json.loads(c.arguments)) for c in calls.finish()] == [
+        ("x", "first", {"b": 1}), ("y", "second", {"a": 2}),
+    ]
+
+
+async def test_llm_sdk_sse_cancel_closes_stream_and_never_replays() -> None:
+    waiting, closed = asyncio.Event(), asyncio.Event()
+
+    class BlockingSSE(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for delta in [{"reasoning_content": "推"}, {"reasoning_content": "推理"}, {"content": "答"}]:
+                data = json.dumps({"choices": [{"delta": delta, "index": 0}]}, ensure_ascii=False)
+                wire = f"data: {data}\r\n\r\n".encode()
+                yield wire[:12]
+                yield wire[12:]
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    def factory(api_key: str, url: str, timeout: float) -> AsyncOpenAI:
+        transport = httpx.MockTransport(lambda req: httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=BlockingSSE(),
+        ))
+        return AsyncOpenAI(api_key=api_key, base_url=url, max_retries=0, http_client=httpx.AsyncClient(transport=transport))
+
+    create = Mock(side_effect=factory)
+    cfg = AppConfig(llm_api_key="test", llm_fallback_enabled=True, llm_fallback_api_keys=["other"])
+    llm = LLMClient(cfg, client_factory=create)
+    pieces = []
+    task = asyncio.create_task(llm.stream_turn([{"role": "user", "content": "q"}], on_piece=pieces.append))
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set()
+        assert pieces[-1].cumulative_reasoning == "推理" and pieces[-1].cumulative_text == "答"
+        create.assert_called_once()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await llm.close()
+
+
+async def test_llm_partial_stream_failure_no_replay_and_factory_reuse() -> None:
+    async def stream() -> AsyncIterator[dict[str, Any]]:
+        yield {"choices": [{"delta": {"content": "partial"}}]}
+        raise httpx.ReadError("connection lost")
+
+    sdk = AsyncMock()
+    sdk.chat.completions.create.side_effect = lambda **kw: stream()
+    factory = Mock(return_value=sdk)
+    llm = LLMClient(
+        AppConfig(llm_api_key="first", llm_fallback_enabled=True, llm_fallback_api_keys=["second"],
+                  llm_fallback_cooldown_seconds=0),
+        client_factory=factory,
+    )
+    results = await asyncio.gather(*(llm.stream_turn([]) for _ in range(8)))
+    assert all(not r.ok and r.error_code == "STREAM_INTERRUPTED" for r in results)
+    factory.assert_called_once()
+    assert sdk.chat.completions.create.await_count == 8
+    await asyncio.gather(llm.close(), llm.close())
+    sdk.aclose.assert_awaited_once()

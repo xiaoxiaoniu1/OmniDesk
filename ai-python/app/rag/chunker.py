@@ -1,20 +1,23 @@
 """Markdown frontmatter parser and structure-aware parent/child chunker."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
-from pathlib import Path
 import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import yaml
 
-PARENT_CHILD_VERSION = "markdown-parent-child-v4"
+# Structured child chunks now repeat table headers and code fences.
+PARENT_CHILD_VERSION = "markdown-parent-child-v5"
 
 _FRONTMATTER_RE = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)(?:\s+#+)?$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
 _EXPANDED_BLOCK_RE = re.compile(r"^(?:表格第|表格表头第|代码第)", re.DOTALL)
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
 _SENTENCE_BREAKS = frozenset({"。", "！", "？", "\n", "；"})
 
 
@@ -85,6 +88,41 @@ def build_index_signature(
     )
 
 
+def _frontmatter(text: str) -> tuple[dict[str, Any], str, str]:
+    normalized = normalize_markdown_newlines(text)
+    match = _FRONTMATTER_RE.match(normalized)
+    if not match:
+        return {}, "", normalized.lstrip("\n")
+    try:
+        metadata = yaml.safe_load(match[1])
+    except yaml.YAMLError as exc:
+        raise ValueError("Invalid Markdown frontmatter") from exc
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError("Markdown frontmatter must be a YAML mapping")
+    return metadata or {}, match[0], normalized[match.end():].lstrip("\n")
+
+
+def _app_from_key(key: str) -> str:
+    parts = Path(key).parts
+    if "zh-CN" not in parts or not (pos := parts.index("zh-CN")):
+        return ""
+    return re.sub(r"[^a-z0-9_]", "_", parts[pos - 1].lower()).strip("_")
+
+
+def _first_heading(body: str) -> str:
+    fence = ""
+    for line in body.splitlines():
+        text = line.strip()
+        if fence:
+            if text.startswith(fence) and not text.strip(fence[0]):
+                fence = ""
+        elif marker := _FENCE_RE.match(text):
+            fence = marker[1]
+        elif (heading := _HEADING_RE.match(text)) and heading[1] == "#":
+            return heading[2].strip()
+    return ""
+
+
 def parse_markdown_document(
     raw_text: str,
     *,
@@ -98,20 +136,7 @@ def parse_markdown_document(
     Returns `None` if the document is marked `needs_review` or non-Chinese (`language != 'zh-CN'`).
     Raises `ValueError` if `strict_hash=True` and `content_sha256` mismatches the body digest.
     """
-    normalized = normalize_markdown_newlines(raw_text)
-    match = _FRONTMATTER_RE.match(normalized)
-    metadata: dict[str, Any] = {}
-    raw_header = ""
-    if match:
-        raw_header = normalized[: match.end()]
-        loaded = yaml.safe_load(match.group(1))
-        if loaded is not None and not isinstance(loaded, dict):
-            raise ValueError("Markdown frontmatter must be a YAML mapping")
-        metadata = dict(loaded or {})
-        body = re.sub(r"\A\n+", "", normalized[match.end() :])
-    else:
-        body = re.sub(r"\A\n+", "", normalized)
-
+    metadata, raw_header, body = _frontmatter(raw_text)
     language = str(metadata.get("language") or "zh-CN").strip()
     if language != "zh-CN":
         return None
@@ -130,32 +155,11 @@ def parse_markdown_document(
     declared_hash = str(metadata.get("content_sha256") or "").strip()
     if strict_hash and declared_hash and declared_hash != computed_hash:
         raise ValueError(f"content_sha256 mismatch: declared={declared_hash} actual={computed_hash}")
-    content_hash = computed_hash
 
-    # Derive title from frontmatter, leading H1, or key stem
-    title = str(metadata.get("title") or "").strip()
-    if not title:
-        for line in body.splitlines():
-            m_h1 = _HEADING_RE.match(line.strip())
-            if m_h1 and len(m_h1.group(1)) == 1:
-                title = m_h1.group(2).strip()
-                break
-    if not title:
-        title = Path(key).stem if key else (fallback_doc_id or "Untitled")
-
-    # Derive product / app_name
-    app_name = str(metadata.get("app_name") or "").strip()
-    product = str(metadata.get("app_display_name") or metadata.get("product") or fallback_product or "").strip()
-    if not app_name and key:
-        parts = [p for p in key.strip("/").split("/") if p]
-        if "zh-CN" in parts:
-            zh_idx = parts.index("zh-CN")
-            if zh_idx >= 1:
-                app_name = re.sub(r"[^a-z0-9_]", "_", parts[zh_idx - 1].lower()).strip("_") or "general"
-    if not app_name:
-        app_name = "general"
-    if not product:
-        product = app_name
+    title = str(metadata.get("title") or "").strip() or _first_heading(body)
+    title = title or (Path(key).stem if key else fallback_doc_id or "Untitled")
+    app_name = str(metadata.get("app_name") or "").strip() or _app_from_key(key) or "general"
+    product = str(metadata.get("app_display_name") or metadata.get("product") or fallback_product).strip() or app_name
 
     doc_id = str(metadata.get("doc_id") or fallback_doc_id or "").strip()
     if not doc_id:
@@ -172,7 +176,7 @@ def parse_markdown_document(
         source_url=source_url,
         language=language,
         ingest_status=ingest_status,
-        content_sha256=content_hash,
+        content_sha256=computed_hash,
         body=body,
         raw_frontmatter=raw_header,
         metadata=metadata,
@@ -191,62 +195,33 @@ def render_markdown_with_frontmatter(
     source_url: str = "",
 ) -> str:
     """Update or synthesize clean YAML frontmatter with fresh `content_sha256` for document save."""
-    clean_body = re.sub(r"\A\n+", "", normalize_markdown_newlines(body))
-    # If caller passed a full markdown file already containing frontmatter, strip & merge it.
-    inline_match = _FRONTMATTER_RE.match(clean_body)
-    inline_meta: dict[str, Any] = {}
-    if inline_match:
-        loaded = yaml.safe_load(inline_match.group(1))
-        if isinstance(loaded, dict):
-            inline_meta = dict(loaded)
-        clean_body = re.sub(r"\A\n+", "", clean_body[inline_match.end() :])
-
-    body_hash = sha256_hex(clean_body)
-
-    if existing_raw:
-        norm_existing = normalize_markdown_newlines(existing_raw)
-        ex_match = _FRONTMATTER_RE.match(norm_existing)
-        if ex_match:
-            header_block = ex_match.group(1)
-            loaded_ex = yaml.safe_load(header_block)
-            meta = dict(loaded_ex) if isinstance(loaded_ex, dict) else {}
-            if title:
-                meta["title"] = title
-            if product:
-                meta["app_display_name"] = product
-            if source_url:
-                meta["source_url"] = source_url
-            meta["content_sha256"] = body_hash
-            meta.setdefault("language", "zh-CN")
-            meta.setdefault("ingest_status", "ready")
-            meta.setdefault("issues", [])
-            yaml_str = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
-            return f"---\n{yaml_str}\n---\n\n{clean_body}"
-
-    eff_app = app_name or str(inline_meta.get("app_name") or "").strip()
-    if not eff_app and key:
-        parts = [p for p in key.strip("/").split("/") if p]
-        if "zh-CN" in parts and parts.index("zh-CN") >= 1:
-            eff_app = re.sub(r"[^a-z0-9_]", "_", parts[parts.index("zh-CN") - 1].lower()).strip("_")
-    if not eff_app or not re.match(r"^[a-z][a-z0-9_]{0,63}$", eff_app):
-        eff_app = "feishu_docs"
-
-    eff_title = title or str(inline_meta.get("title") or "").strip() or (Path(key).stem if key else "知识文档")
-    eff_product = product or str(inline_meta.get("app_display_name") or inline_meta.get("product") or eff_app).strip()
-    eff_doc_id = doc_id or str(inline_meta.get("doc_id") or "").strip() or (Path(key).stem if key else sha256_hex(eff_title)[:16])
-    eff_url = source_url or str(inline_meta.get("source_url") or f"https://www.feishu.cn/hc/zh-CN/articles/{eff_doc_id}").strip()
-
-    meta = {
-        "doc_id": eff_doc_id,
-        "app_name": eff_app,
-        "app_display_name": eff_product,
-        "title": eff_title,
-        "source_url": eff_url,
-        "language": "zh-CN",
-        "ingest_status": "ready",
-        "issues": [],
-        "content_sha256": body_hash,
-    }
+    inline, _, clean_body = _frontmatter(normalize_markdown_newlines(body).lstrip("\n"))
+    meta, header, _ = _frontmatter(existing_raw or "")
+    if not header:
+        app = app_name or str(inline.get("app_name") or "").strip() or _app_from_key(key)
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", app):
+            app = "feishu_docs"
+        default_title = Path(key).stem if key else "知识文档"
+        title = title or str(inline.get("title") or default_title).strip()
+        doc_id = doc_id or str(inline.get("doc_id") or "").strip() or (Path(key).stem if key else sha256_hex(title)[:16])
+        meta = {
+            "doc_id": doc_id,
+            "app_name": app,
+            "app_display_name": str(inline.get("app_display_name") or inline.get("product") or app).strip(),
+            "title": title,
+            "source_url": str(inline.get("source_url") or f"https://www.feishu.cn/hc/zh-CN/articles/{doc_id}").strip(),
+        }
+    # An edit may change display metadata, never the identity of an existing document.
+    if title:
+        meta["title"] = title
+    if product:
+        meta["app_display_name"] = product
+    if source_url:
+        meta["source_url"] = source_url
+    meta.setdefault("language", "zh-CN")
+    meta.setdefault("ingest_status", "ready")
+    meta.setdefault("issues", [])
+    meta["content_sha256"] = sha256_hex(clean_body)
     yaml_str = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
     return f"---\n{yaml_str}\n---\n\n{clean_body}"
 
@@ -306,12 +281,31 @@ def _format_heading_prefix(heading_path: str, max_chars: int) -> str:
     budget = min(100, max(16, max_chars // 3))
     while len(parts) > 2 and len(" / ".join(parts)) > budget:
         parts.pop(1)
-    while len(parts) > 1 and parts[0] and len(" / ".join(parts)) > budget:
-        parts[0] = parts[0][:-1]
-    clipped = " / ".join(parts).strip()
-    if len(clipped) > budget:
-        clipped = clipped[:budget]
+    if len(parts) == 2:
+        parts[0] = parts[0][:max(0, budget - len(parts[1]) - 3)]
+    clipped = " / ".join(parts).strip()[:budget]
     return f"# {clipped}\n\n"
+
+
+def _windows(text: str, width: int, overlap: int = 0) -> Iterator[str]:
+    """Prefer a sentence break in the latter half. Always advance, even at maximum overlap."""
+    if width <= 0:
+        raise ValueError("Structure exceeds chunk budget")
+    overlap = min(max(0, overlap), width // 2)
+    start = 0
+    while start < len(text):
+        end = min(start + width, len(text))
+        if end < len(text):
+            half = start + width // 2
+            end = next((i + 1 for i in range(end - 1, half - 1, -1) if text[i] in _SENTENCE_BREAKS), end)
+        if part := text[start:end].strip():
+            yield part
+        if end == len(text):
+            break
+        start = max(start + 1, end - overlap)
+        if not overlap:
+            while start < len(text) and text[start].isspace():
+                start += 1
 
 
 class _MarkdownBlockSplitter:
@@ -319,7 +313,7 @@ class _MarkdownBlockSplitter:
 
     def __init__(self, max_chars: int, target_chars: int) -> None:
         self.max_chars = max_chars
-        self.target_chars = min(target_chars, max_chars)
+        self.target_chars = min(target_chars, max_chars) if target_chars > 0 else max_chars
 
     def split(self, title: str, body: str) -> list[tuple[str, str]]:
         """Return list of `(chunk_text, heading_path)` fragments packed within `max_chars`."""
@@ -332,7 +326,7 @@ class _MarkdownBlockSplitter:
         while idx < n:
             line = lines[idx]
             stripped = line.strip()
-            if not stripped or stripped == f"# {title}":
+            if not stripped:
                 idx += 1
                 continue
 
@@ -340,32 +334,22 @@ class _MarkdownBlockSplitter:
             if m_heading:
                 level = len(m_heading.group(1)) - 1
                 sections[level] = m_heading.group(2).strip()
-                for deeper in range(level + 1, 6):
-                    sections[deeper] = None
+                sections[level + 1:] = [None] * (5 - level)
                 idx += 1
                 continue
 
-            path_parts = [title]
-            for sec in sections:
-                if sec and sec != title:
-                    path_parts.append(sec)
-            heading_path = " / ".join(path_parts)
+            heading_path = " / ".join([title, *(sec for sec in sections if sec and sec != title)])
             prefix = _format_heading_prefix(heading_path, self.max_chars)
 
             # 1. Fenced code block: keep together or repeat fences across chunks
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                marker_char = "`" if stripped.startswith("```") else "~"
-                fence_len = 0
-                while fence_len < len(stripped) and stripped[fence_len] == marker_char:
-                    fence_len += 1
-                close_fence = marker_char * fence_len
-                close_re = re.compile(rf"^{re.escape(marker_char)}{{{fence_len},}}\s*$")
+            if fence := _FENCE_RE.match(stripped):
+                close_fence = fence[1]
                 idx += 1
                 code_lines: list[str] = []
                 while idx < n:
                     cand = lines[idx]
                     idx += 1
-                    if close_re.match(cand.strip()):
+                    if cand.strip().startswith(close_fence) and not cand.strip().strip(close_fence[0]):
                         break
                     code_lines.append(cand)
                 self._emit_structured(
@@ -432,36 +416,11 @@ class _MarkdownBlockSplitter:
             packed.append((text, heading_path))
         return packed
 
-    def _fitting_part(self, prefix: str, text: str, suffix: str) -> str:
-        avail = self.max_chars - len(prefix) - len(suffix)
-        if avail <= 0:
-            raise ValueError("Heading/structure prefix exceeds max_chars budget")
-        limit = min(self.target_chars, avail, len(text))
-        if limit <= 0:
-            limit = min(avail, len(text))
-        return text[:limit]
-
     def _emit_plain(
-        self,
-        out: list[tuple[str, str]],
-        prefix: str,
-        heading_path: str,
-        text: str,
+        self, out: list[tuple[str, str]], prefix: str, heading_path: str, text: str,
     ) -> None:
-        remaining = text.strip()
-        while remaining:
-            part = self._fitting_part(prefix, remaining, "")
-            if len(part) < len(remaining):
-                best_break = -1
-                half = len(part) // 2
-                for pos in range(len(part) - 1, half - 1, -1):
-                    if part[pos] in _SENTENCE_BREAKS:
-                        best_break = pos + 1
-                        break
-                if best_break >= half and best_break > 0:
-                    part = part[:best_break]
-            out.append((prefix + part, heading_path))
-            remaining = remaining[len(part) :].strip()
+        width = min(self.target_chars, self.max_chars - len(prefix))
+        out.extend((prefix + part, heading_path) for part in _windows(text.strip(), width))
 
     def _emit_structured(
         self,
@@ -473,30 +432,33 @@ class _MarkdownBlockSplitter:
         rows: list[str],
         close_str: str,
     ) -> None:
-        current: list[str] = []
-        for row_idx, row in enumerate(rows):
-            joined = row if not current else ("\n".join(current) + "\n" + row)
-            if len(prefix) + len(open_str) + len(joined) + len(close_str) > self.max_chars:
-                if current:
-                    out.append((prefix + open_str + "\n".join(current) + close_str, heading_path))
-                    current.clear()
-                if len(prefix) + len(open_str) + len(row) + len(close_str) > self.max_chars:
-                    if not close_str:
-                        self._emit_oversized_table_row(out, prefix, heading_path, open_str, row, row_idx + 1)
-                    else:
-                        self._emit_oversized_code_line(out, prefix, heading_path, open_str, row, close_str, row_idx + 1)
-                    continue
-            current.append(row)
-
-        if current or not rows:
-            body_rows = "\n".join(current)
-            candidate = prefix + open_str + body_rows + close_str
-            if not rows and not close_str and len(candidate) > self.max_chars:
-                first_line = open_str.splitlines()[0] if open_str.splitlines() else ""
-                for col_idx, col_val in enumerate(_parse_table_cells(first_line)):
-                    self._emit_plain(out, f"{prefix}表格表头第 {col_idx + 1} 列\n\n", heading_path, col_val)
+        capacity = self.max_chars - len(prefix) - len(open_str) - len(close_str)
+        if not rows:
+            if capacity >= 0:
+                out.append((prefix + open_str + close_str, heading_path))
+            elif close_str:
+                raise ValueError("Code fence exceeds chunk budget")
             else:
-                out.append((candidate, heading_path))
+                for i, col in enumerate(_parse_table_cells(open_str.splitlines()[0]), 1):
+                    self._emit_plain(out, f"{prefix}表格表头第 {i} 列\n\n", heading_path, col)
+            return
+
+        start = used = 0
+        for idx, row in enumerate(rows):
+            if used + len(row) > capacity:
+                if start < idx:
+                    out.append((prefix + open_str + "\n".join(rows[start:idx]) + close_str, heading_path))
+                start, used = idx, 0
+            if len(row) > capacity:
+                if close_str:
+                    self._emit_oversized_code_line(out, prefix, heading_path, open_str, row, close_str, idx + 1)
+                else:
+                    self._emit_oversized_table_row(out, prefix, heading_path, open_str, row, idx + 1)
+                start = idx + 1
+            else:
+                used += len(row) + 1
+        if start < len(rows):
+            out.append((prefix + open_str + "\n".join(rows[start:]) + close_str, heading_path))
 
     def _emit_oversized_table_row(
         self,
@@ -523,7 +485,7 @@ class _MarkdownBlockSplitter:
             return
         for col_idx, col_name in enumerate(columns):
             location = f"{prefix}表格第 {row_number} 行，第 {col_idx + 1} 列\n"
-            if col_idx > 0 and values[0] and len(values[0]) <= 40:
+            if col_idx > 0 and values[0] and len(values[0]) <= min(40, self.max_chars - len(location) - 16):
                 location += f"行标识：{values[0]}\n"
             label = f"列名：{col_name}\n\n"
             content = values[col_idx] if values[col_idx] else "（空单元格）"
@@ -542,12 +504,14 @@ class _MarkdownBlockSplitter:
         close_str: str,
         line_number: int,
     ) -> None:
-        remaining = row
         ctx_prefix = f"{prefix}代码第 {line_number} 行片段（按顺序拼接还原原行）\n\n{open_str}"
-        while remaining:
-            part = self._fitting_part(ctx_prefix, remaining, close_str)
-            out.append((ctx_prefix + part + close_str, heading_path))
-            remaining = remaining[len(part) :]
+        if len(ctx_prefix) + len(close_str) >= self.max_chars:
+            ctx_prefix = prefix + open_str
+        width = min(self.target_chars, self.max_chars - len(ctx_prefix) - len(close_str))
+        if width <= 0:
+            raise ValueError("Code fence exceeds chunk budget")
+        for start in range(0, len(row), width):
+            out.append((ctx_prefix + row[start:start + width] + close_str, heading_path))
 
 
 def _split_children_from_parent(
@@ -560,59 +524,25 @@ def _split_children_from_parent(
     child_overlap: int,
 ) -> list[ChildChunk]:
     """Slice a parent chunk into overlapping child chunks while retaining heading context."""
-    prefix_split = parent_text.find("\n\n")
-    prefix = parent_text[: prefix_split + 2] if (parent_text.startswith("# ") and prefix_split >= 0) else ""
-    body = parent_text[len(prefix) :].strip() if prefix else parent_text.strip()
+    if len(parent_text) <= child_max:
+        parts = [parent_text]
+    else:
+        _, _, body = parent_text.partition("\n\n")
+        prefix = _format_heading_prefix(heading_path, child_max)
+        width = min(child_max - len(prefix), max(40, child_target - len(prefix)))
+        structured = any(
+            _FENCE_RE.match(line.strip()) or _TABLE_SEP_RE.match(line) for line in body.splitlines()
+        )
+        if structured:
+            splitter = _MarkdownBlockSplitter(child_max, child_target)
+            parts = [text for text, _ in splitter.split(heading_path, body)]
+        else:
+            parts = [prefix + part for part in _windows(body.strip(), width, child_overlap)]
 
-    if len(parent_text) <= child_max or not body:
-        return [
-            ChildChunk(
-                child_id=f"{parent_id}#c0",
-                parent_id=parent_id,
-                child_index=0,
-                heading_path=heading_path,
-                content=parent_text,
-            )
-        ]
-
-    max_body_budget = max(40, child_max - len(prefix))
-    body_target = min(max_body_budget, max(40, child_target - len(prefix)))
-    overlap = max(0, min(child_overlap, body_target // 2))
-    total_len = len(body)
-
-    children: list[ChildChunk] = []
-    start = 0
-    child_idx = 0
-    while start < total_len:
-        end = min(total_len, start + body_target)
-        if end < total_len:
-            half = start + (end - start) // 2
-            best_break = -1
-            for pos in range(end - 1, half - 1, -1):
-                if body[pos] in _SENTENCE_BREAKS:
-                    best_break = pos + 1
-                    break
-            if best_break > half:
-                end = best_break
-
-        segment = body[start:end].strip()
-        if segment:
-            children.append(
-                ChildChunk(
-                    child_id=f"{parent_id}#c{child_idx}",
-                    parent_id=parent_id,
-                    child_index=child_idx,
-                    heading_path=heading_path,
-                    content=prefix + segment,
-                )
-            )
-            child_idx += 1
-
-        if end >= total_len:
-            break
-        start = max(start + 1, end - overlap)
-
-    return children
+    return [
+        ChildChunk(f"{parent_id}#c{idx}", parent_id, idx, heading_path, text)
+        for idx, text in enumerate(parts)
+    ]
 
 
 def split_parent_child(

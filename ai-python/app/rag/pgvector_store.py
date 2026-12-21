@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 import logging
 import math
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, field
+from itertools import islice
+from typing import LiteralString, TypedDict
 
+from psycopg import AsyncCursor, Error as PsycopgError, sql
 from psycopg_pool import AsyncConnectionPool
 
 from app.clients.bge_models import BgeModelsClient, EmbeddingResult
@@ -82,7 +86,9 @@ class IndexStats:
 
 def format_vector_literal(vec: Sequence[float]) -> str:
     """Format float sequence into pgvector literal `[v1,v2,...]`."""
-    return "[" + ",".join(f"{float(v):.8g}" for v in vec) + "]"
+    if not all(math.isfinite(val) for val in vec):
+        raise ValueError("Non-finite pgvector element")
+    return "[" + ",".join(f"{v:.8g}" for v in vec) + "]"
 
 
 def resolve_ivfflat_lists(configured_lists: int, total_children: int) -> int:
@@ -91,7 +97,7 @@ def resolve_ivfflat_lists(configured_lists: int, total_children: int) -> int:
         return 0
     if configured_lists > 0:
         return min(configured_lists, total_children)
-    dynamic = int(math.floor(math.sqrt(total_children)))
+    dynamic = math.isqrt(total_children)
     return max(MIN_IVFFLAT_ROWS, min(256, dynamic))
 
 
@@ -112,51 +118,47 @@ def fuse_child_scores(
       - `child_fused = 0.65 * dense_clamped + 0.35 * sparse_norm`
       - `parent_score = top1_child + 0.10 * top2_child`
     """
-    by_child: dict[str, tuple[str, float, float]] = {}
+    dense: dict[str, float] = {}
+    sparse: dict[str, float] = {}
+    parents: dict[str, str] = {}
+    for hits, scores in ((dense_hits, dense), (sparse_hits, sparse)):
+        for hit in hits:
+            if not hit.child_id or not hit.parent_id or not math.isfinite(hit.score):
+                continue
+            if parents.setdefault(hit.child_id, hit.parent_id) != hit.parent_id:
+                raise ValueError("Conflicting parents for a single child ID")
+            scores[hit.child_id] = max(scores.get(hit.child_id, 0.0), hit.score)
 
-    for hit in dense_hits:
-        norm_dense = max(0.0, min(1.0, float(hit.score)))
-        prev = by_child.get(hit.child_id)
-        if prev is None:
-            by_child[hit.child_id] = (hit.parent_id, norm_dense, 0.0)
-        else:
-            by_child[hit.child_id] = (prev[0], max(prev[1], norm_dense), prev[2])
-
-    max_sparse = max((float(h.score) for h in sparse_hits), default=0.0)
-    sparse_denom = max(max_sparse, max(sparse_norm_floor, 1e-6))
-    for hit in sparse_hits:
-        norm_sparse = max(0.0, min(1.0, float(hit.score) / sparse_denom))
-        prev = by_child.get(hit.child_id)
-        if prev is None:
-            by_child[hit.child_id] = (hit.parent_id, 0.0, norm_sparse)
-        else:
-            by_child[hit.child_id] = (prev[0], prev[1], max(prev[2], norm_sparse))
-
-    parent_top2: dict[str, list[float]] = {}
-    for parent_id, d_score, s_score in by_child.values():
-        fused = dense_weight * d_score + sparse_weight * s_score
-        top2 = parent_top2.get(parent_id)
-        if top2 is None:
-            parent_top2[parent_id] = [fused, 0.0]
-        elif fused >= top2[0]:
-            top2[1] = top2[0]
-            top2[0] = fused
-        elif fused > top2[1]:
-            top2[1] = fused
-
-    aggregated = [
-        FusedParentScore(
-            parent_id=pid,
-            score=scores[0] + second_child_bonus * scores[1],
+    denom = max(max(sparse.values(), default=0.0), sparse_norm_floor, 1e-6)
+    best: dict[str, tuple[float, float]] = {}
+    for child, parent in parents.items():
+        score = (
+            dense_weight * min(1.0, dense.get(child, 0.0))
+            + sparse_weight * min(1.0, sparse.get(child, 0.0) / denom)
         )
-        for pid, scores in parent_top2.items()
-    ]
-    aggregated.sort(key=lambda item: (-item.score, item.parent_id))
-    return aggregated
+        first, second = best.get(parent, (0.0, 0.0))
+        best[parent] = (score, first) if score >= first else (first, max(second, score))
+
+    fused = [FusedParentScore(pid, a + second_child_bonus * b) for pid, (a, b) in best.items()]
+    return sorted(fused, key=lambda item: (-item.score, item.parent_id))
+
+
+class _ChunkSizes(TypedDict):
+    parent_target: int
+    parent_max: int
+    child_target: int
+    child_max: int
+    child_overlap: int
+
+
+async def _insert(cur: AsyncCursor, statement: LiteralString, rows: Iterable[tuple[object, ...]]) -> None:
+    iterator = iter(rows)
+    while batch := list(islice(iterator, WRITE_BATCH_SIZE)):
+        await cur.executemany(statement, batch)
 
 
 class PgVectorStore:
-    """Async PGVector repository managing `rag_index_meta`, `rag_parent_chunk`, `rag_child_chunk`, and `rag_child_sparse_posting`."""
+    """One shared psycopg pool. All index mutations are scoped to explicit transactions."""
 
     def __init__(
         self,
@@ -168,88 +170,67 @@ class PgVectorStore:
         self._external_pool = pool is not None
         self._pool = pool
         self._pool_lock = asyncio.Lock()
-        self._opened = pool is not None
-        self._cached_products: set[str] = set()
+        self._closed = False
+        self._cached_products: set[str] | None = None
+        self._product_lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
 
     async def _ensure_pool(self) -> AsyncConnectionPool:
-        if self._pool is not None and self._opened:
-            return self._pool
         async with self._pool_lock:
+            if self._closed:
+                raise RuntimeError("PGVector store closed")
             if self._pool is None:
-                self._pool = AsyncConnectionPool(
-                    conninfo=self.config.pg_dsn,
-                    min_size=0,
-                    max_size=self.config.pg_max_pool_size,
-                    open=False,
-                    kwargs={"autocommit": False},
+                pool = AsyncConnectionPool(
+                    conninfo=self.config.pg_dsn, min_size=0, max_size=self.config.pg_max_pool_size, open=False,
                 )
-            if not self._opened:
-                await self._pool.open(wait=False)
-                self._opened = True
+                async with AsyncExitStack() as cleanup:
+                    cleanup.push_async_callback(pool.close)
+                    await pool.open(wait=False)
+                    self._pool = pool
+                    cleanup.pop_all()
             return self._pool
 
     async def close(self) -> None:
-        if self._pool is not None and not self._external_pool and self._opened:
-            await self._pool.close()
-            self._opened = False
+        async with self._pool_lock:
+            self._closed = True
+            if self._pool is not None and not self._external_pool:
+                await self._pool.close()
+                self._pool = None
+
+    @asynccontextmanager
+    async def _cursor(self) -> AsyncIterator[AsyncCursor]:
+        pool = await self._ensure_pool()
+        async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            yield cur
 
     async def get_active_signature(self) -> str | None:
-        """Read active index signature from `rag_index_meta`; returns None if missing or PG offline."""
         try:
-            pool = await self._ensure_pool()
-            async with pool.connection() as conn:
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        "SELECT signature FROM rag_index_meta WHERE meta_key = %s",
-                        (META_KEY_ACTIVE,),
-                    )
-                    row = await cur.fetchone()
-                    return str(row[0]) if row and row[0] else None
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.debug("PGVector get_active_signature unavailable errorType=%s", type(exc).__name__)
+            async with self._cursor() as cur:
+                await cur.execute("SELECT signature FROM rag_index_meta WHERE meta_key = %s", (META_KEY_ACTIVE,))
+                row = await cur.fetchone()
+                return row[0] if row else None
+        except (PsycopgError, OSError) as exc:
+            logger.debug("Index signature unavailable", extra={"error_type": type(exc).__name__})
             return None
 
     async def list_products(self, refresh: bool = False) -> set[str]:
-        """Return distinct Chinese product names stored in `rag_parent_chunk`."""
-        if self._cached_products and not refresh:
-            return set(self._cached_products)
-        try:
-            pool = await self._ensure_pool()
-            async with pool.connection() as conn:
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        "SELECT DISTINCT product FROM rag_parent_chunk WHERE language = 'zh-CN'"
-                    )
-                    rows = await cur.fetchall()
-                    self._cached_products = {str(r[0]) for r in rows if r and r[0]}
-                    return set(self._cached_products)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.debug("PGVector list_products unavailable errorType=%s", type(exc).__name__)
-            return set(self._cached_products)
+        async with self._product_lock:
+            if refresh or self._cached_products is None:
+                try:
+                    async with self._cursor() as cur:
+                        await cur.execute("SELECT DISTINCT product FROM rag_parent_chunk WHERE language = 'zh-CN'")
+                        self._cached_products = {row[0] for row in await cur.fetchall() if row[0]}
+                except (PsycopgError, OSError) as exc:
+                    logger.debug("Product lookup unavailable", extra={"error_type": type(exc).__name__})
+            return set(self._cached_products or ())
 
     async def list_document_hashes(self) -> dict[str, str]:
-        """Return `doc_id -> content_sha256` mapping for consistent documents currently in PGVector."""
-        pool = await self._ensure_pool()
-        async with pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    SELECT doc_id, MIN(content_sha256) AS min_hash, MAX(content_sha256) AS max_hash
-                    FROM rag_parent_chunk
-                    WHERE language = 'zh-CN'
-                    GROUP BY doc_id
-                    """
-                )
-                rows = await cur.fetchall()
-                hashes: dict[str, str] = {}
-                for doc_id, min_h, max_h in rows:
-                    if doc_id and min_h and min_h == max_h:
-                        hashes[str(doc_id)] = str(min_h)
-                return hashes
+        async with self._cursor() as cur:
+            await cur.execute("""
+                SELECT doc_id, MIN(content_sha256), MAX(content_sha256)
+                FROM rag_parent_chunk WHERE language = 'zh-CN' GROUP BY doc_id
+            """)
+            return {doc: low for doc, low, high in await cur.fetchall() if doc and low and low == high}
 
     async def search_dense(
         self,
@@ -263,33 +244,29 @@ class PgVectorStore:
         """Search `rag_child_chunk.dense_vec` using pgvector cosine similarity `1 - (dense_vec <=> query)`."""
         if not query_dense:
             return []
-        vec_literal = format_vector_literal(query_dense)
-        eff_limit = max(1, int(limit or self.config.rag_dense_top_k))
-        eff_threshold = self.config.rag_similarity_threshold if min_similarity is None else min_similarity
-        eff_probes = max(1, int(probes or self.config.pg_ivfflat_probes))
-        prod_filter = product.strip() if (product and product.strip()) else None
-
-        pool = await self._ensure_pool()
-        async with pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cur:
-                    await cur.execute(f"SET LOCAL ivfflat.probes = {eff_probes}")
-                    await cur.execute(
-                        """
-                        SELECT child_id, parent_id, 1.0 - (dense_vec <=> %s::vector) AS score
-                        FROM rag_child_chunk
-                        WHERE language = 'zh-CN' AND (%s::text IS NULL OR product = %s)
-                        ORDER BY dense_vec <=> %s::vector
-                        LIMIT %s
-                        """,
-                        (vec_literal, prod_filter, prod_filter, vec_literal, eff_limit),
-                    )
-                    rows = await cur.fetchall()
-                    return [
-                        ChildScoreHit(child_id=str(cid), parent_id=str(pid), score=float(sc))
-                        for cid, pid, sc in rows
-                        if sc is not None and float(sc) >= eff_threshold
-                    ]
+        if len(query_dense) != self.config.rag_embed_dim:
+            raise ValueError("Query embedding dimension mismatch")
+        vector = format_vector_literal(query_dense)
+        threshold = self.config.rag_similarity_threshold if min_similarity is None else min_similarity
+        product = (product or "").strip() or None
+        probes = max(1, probes or self.config.pg_ivfflat_probes)
+        limit = max(1, limit or self.config.rag_dense_top_k)
+        async with self._cursor() as cur:
+            await cur.execute("SELECT set_config('ivfflat.probes', %s, true)", (str(probes),))
+            await cur.execute(
+                """
+                SELECT child_id, parent_id, 1.0 - (dense_vec <=> %s::vector) AS score
+                FROM rag_child_chunk
+                WHERE language = 'zh-CN' AND (%s::text IS NULL OR product = %s)
+                ORDER BY dense_vec <=> %s::vector
+                LIMIT %s
+                """,
+                (vector, product, product, vector, limit),
+            )
+            return [
+                ChildScoreHit(cid, pid, score) for cid, pid, score in await cur.fetchall()
+                if score is not None and math.isfinite(score) and score >= threshold
+            ]
 
     async def search_sparse(
         self,
@@ -299,189 +276,137 @@ class PgVectorStore:
         limit: int | None = None,
     ) -> list[ChildScoreHit]:
         """Exact inner-product sparse retrieval over `rag_child_sparse_posting (token_id, weight)`."""
-        if not query_sparse:
+        pairs = query_sparse.items() if isinstance(query_sparse, dict) else query_sparse
+        unique: dict[int, float] = {}
+        for token, weight in pairs:
+            if 0 <= token <= 2**31 - 1 and math.isfinite(weight) and weight > 0:
+                unique[token] = max(weight, unique.get(token, 0.0))
+        if not unique:
             return []
-        pairs = list(query_sparse.items()) if isinstance(query_sparse, dict) else list(query_sparse)
-        valid = [(int(tid), float(w)) for tid, w in pairs if w is not None and float(w) > 0.0]
-        if not valid:
-            return []
-        valid.sort(key=lambda item: -item[1])
-        top_terms = valid[:MAX_QUERY_SPARSE_TERMS]
-        token_ids = [t[0] for t in top_terms]
-        weights = [t[1] for t in top_terms]
-
-        eff_limit = max(1, int(limit or self.config.rag_sparse_top_k))
-        prod_filter = product.strip() if (product and product.strip()) else None
-
-        pool = await self._ensure_pool()
-        async with pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    WITH query_terms(token_id, q_weight) AS (
-                        SELECT * FROM unnest(%s::int4[], %s::float4[])
-                    ),
-                    scored AS (
-                        SELECT p.child_id, SUM(p.weight * q.q_weight) AS score
-                        FROM rag_child_sparse_posting p
-                        JOIN query_terms q ON p.token_id = q.token_id
-                        WHERE p.language = 'zh-CN' AND (%s::text IS NULL OR p.product = %s)
-                        GROUP BY p.child_id
-                        ORDER BY score DESC
-                        LIMIT %s
-                    )
-                    SELECT s.child_id, c.parent_id, s.score
-                    FROM scored s
-                    JOIN rag_child_chunk c ON c.child_id = s.child_id
-                    ORDER BY s.score DESC
-                    """,
-                    (token_ids, weights, prod_filter, prod_filter, eff_limit),
+        ids = sorted(unique, key=lambda token: (-unique[token], token))[:MAX_QUERY_SPARSE_TERMS]
+        product = (product or "").strip() or None
+        limit = max(1, limit or self.config.rag_sparse_top_k)
+        async with self._cursor() as cur:
+            await cur.execute(
+                """
+                WITH query_terms(token_id, q_weight) AS (
+                    SELECT * FROM unnest(%s::int4[], %s::float4[])
+                ), scored AS (
+                    SELECT p.child_id, SUM(p.weight * q.q_weight) AS score
+                    FROM rag_child_sparse_posting p
+                    JOIN query_terms q ON p.token_id = q.token_id
+                    WHERE p.language = 'zh-CN' AND (%s::text IS NULL OR p.product = %s)
+                    GROUP BY p.child_id
+                    ORDER BY score DESC, p.child_id
+                    LIMIT %s
                 )
-                rows = await cur.fetchall()
-                return [
-                    ChildScoreHit(child_id=str(cid), parent_id=str(pid), score=float(sc))
-                    for cid, pid, sc in rows
-                    if sc is not None
-                ]
+                SELECT s.child_id, c.parent_id, s.score
+                FROM scored s JOIN rag_child_chunk c ON c.child_id = s.child_id
+                ORDER BY s.score DESC, s.child_id
+                """,
+                (ids, [unique[token] for token in ids], product, product, limit),
+            )
+            return [ChildScoreHit(*row) for row in await cur.fetchall() if row[2] is not None]
 
     async def find_parents_by_ids(self, parent_ids: Sequence[str]) -> dict[str, ParentChunkRecord]:
-        """Batch-fetch full parent chunk text and metadata from `rag_parent_chunk`."""
-        ids = [pid for pid in parent_ids if pid]
+        ids = list(dict.fromkeys(pid for pid in parent_ids if pid))
         if not ids:
             return {}
-        pool = await self._ensure_pool()
-        async with pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    SELECT parent_id, doc_id, product, title, heading_path, source_url, content
-                    FROM rag_parent_chunk
-                    WHERE parent_id = ANY(%s::text[])
-                    """,
-                    (ids,),
-                )
-                rows = await cur.fetchall()
-                return {
-                    str(pid): ParentChunkRecord(
-                        parent_id=str(pid),
-                        doc_id=str(did),
-                        product=str(prod),
-                        title=str(title),
-                        heading_path=str(hpath),
-                        source_url=str(url),
-                        content=str(content),
-                    )
-                    for pid, did, prod, title, hpath, url, content in rows
-                }
+        async with self._cursor() as cur:
+            await cur.execute(
+                """
+                SELECT parent_id, doc_id, product, title, heading_path, source_url, content
+                FROM rag_parent_chunk WHERE parent_id = ANY(%s::text[])
+                """,
+                (ids,),
+            )
+            return {row[0]: ParentChunkRecord(*row) for row in await cur.fetchall()}
+
+    async def _insert_chunks(self, cur: AsyncCursor, docs: Sequence[EncodedDocumentChunks]) -> None:
+        """Stream rows in FK order, avoiding materialization of every sparse posting in memory."""
+        await _insert(cur, """
+            INSERT INTO rag_parent_chunk
+                (parent_id, doc_id, product, title, heading_path, source_url, content_sha256, language, parent_index, content)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'zh-CN', %s, %s)
+        """, (
+            (p.parent_id, d.doc_id, d.product, d.title, p.heading_path, d.source_url,
+             d.content_sha256, p.parent_index, p.content)
+            for d in docs for p in d.parents
+        ))
+        await _insert(cur, """
+            INSERT INTO rag_child_chunk
+                (child_id, parent_id, doc_id, product, language, child_index, content, dense_vec)
+            VALUES (%s, %s, %s, %s, 'zh-CN', %s, %s, %s::vector)
+        """, (
+            (c.child_id, p.parent_id, d.doc_id, d.product, c.child_index, c.content,
+             format_vector_literal(d.child_embeddings[c.child_id].dense))
+            for d in docs for p in d.parents for c in p.children
+        ))
+        await _insert(cur, """
+            INSERT INTO rag_child_sparse_posting (token_id, child_id, product, language, weight)
+            VALUES (%s, %s, %s, 'zh-CN', %s)
+        """, (
+            (token, child.child_id, doc.product, weight)
+            for doc in docs for parent in doc.parents for child in parent.children
+            for token, weight in doc.child_embeddings[child.child_id].sparse
+        ))
 
     async def replace_documents(self, docs: Sequence[EncodedDocumentChunks]) -> None:
-        """Transactionally replace parent chunks, child chunks, and sparse postings for given documents."""
         if not docs:
             return
-        doc_ids = [d.doc_id for d in docs]
-        parent_rows: list[tuple[object, ...]] = []
-        child_rows: list[tuple[object, ...]] = []
-        posting_rows: list[tuple[object, ...]] = []
-
-        for doc in docs:
-            for parent in doc.parents:
-                parent_rows.append(
-                    (
-                        parent.parent_id,
-                        doc.doc_id,
-                        doc.product,
-                        doc.title,
-                        parent.heading_path,
-                        doc.source_url,
-                        doc.content_sha256,
-                        parent.parent_index,
-                        parent.content,
-                    )
-                )
-                for child in parent.children:
-                    emb = doc.child_embeddings[child.child_id]
-                    child_rows.append(
-                        (
-                            child.child_id,
-                            parent.parent_id,
-                            doc.doc_id,
-                            doc.product,
-                            child.child_index,
-                            child.content,
-                            format_vector_literal(emb.dense),
-                        )
-                    )
-                    for token_id, weight in emb.sparse:
-                        posting_rows.append(
-                            (
-                                int(token_id),
-                                child.child_id,
-                                doc.product,
-                                float(weight),
-                            )
-                        )
-
-        pool = await self._ensure_pool()
-        async with pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        "DELETE FROM rag_parent_chunk WHERE doc_id = ANY(%s::text[])",
-                        (doc_ids,),
-                    )
-                    for start in range(0, len(parent_rows), WRITE_BATCH_SIZE):
-                        await cur.executemany(
-                            """
-                            INSERT INTO rag_parent_chunk
-                                (parent_id, doc_id, product, title, heading_path, source_url, content_sha256, language, parent_index, content)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, 'zh-CN', %s, %s)
-                            """,
-                            parent_rows[start : start + WRITE_BATCH_SIZE],
-                        )
-                    for start in range(0, len(child_rows), WRITE_BATCH_SIZE):
-                        await cur.executemany(
-                            """
-                            INSERT INTO rag_child_chunk
-                                (child_id, parent_id, doc_id, product, language, child_index, content, dense_vec)
-                            VALUES (%s, %s, %s, %s, 'zh-CN', %s, %s, %s::vector)
-                            """,
-                            child_rows[start : start + WRITE_BATCH_SIZE],
-                        )
-                    for start in range(0, len(posting_rows), WRITE_BATCH_SIZE):
-                        await cur.executemany(
-                            """
-                            INSERT INTO rag_child_sparse_posting
-                                (token_id, child_id, product, language, weight)
-                            VALUES (%s, %s, %s, 'zh-CN', %s)
-                            """,
-                            posting_rows[start : start + WRITE_BATCH_SIZE],
-                        )
+        async with self._cursor() as cur:
+            await cur.execute("DELETE FROM rag_parent_chunk WHERE doc_id = ANY(%s::text[])", ([d.doc_id for d in docs],))
+            await self._insert_chunks(cur, docs)
+        self._cached_products = None
 
     async def delete_documents(self, doc_ids: Sequence[str]) -> None:
-        """Delete stale documents (cascading to child chunks and sparse postings)."""
-        ids = [d for d in doc_ids if d]
-        if not ids:
-            return
-        pool = await self._ensure_pool()
-        async with pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        "DELETE FROM rag_parent_chunk WHERE doc_id = ANY(%s::text[])",
-                        (ids,),
-                    )
+        if ids := [doc_id for doc_id in doc_ids if doc_id]:
+            async with self._cursor() as cur:
+                await cur.execute("DELETE FROM rag_parent_chunk WHERE doc_id = ANY(%s::text[])", (ids,))
+            self._cached_products = None
 
     async def clear_all(self) -> None:
-        """Wipe all chunks and active meta prior to a full force rebuild."""
-        pool = await self._ensure_pool()
-        async with pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cur:
-                    await cur.execute("DELETE FROM rag_parent_chunk")
-                    await cur.execute(
-                        "DELETE FROM rag_index_meta WHERE meta_key = %s",
-                        (META_KEY_ACTIVE,),
-                    )
+        async with self._cursor() as cur:
+            await cur.execute("DELETE FROM rag_parent_chunk")
+            await cur.execute("DELETE FROM rag_index_meta WHERE meta_key = %s", (META_KEY_ACTIVE,))
+        self._cached_products = None
+
+    async def _publish(self, cur: AsyncCursor, signature: str, rebuild: bool) -> IndexStats:
+        await cur.execute("""
+            SELECT COUNT(DISTINCT doc_id), COUNT(*),
+                   (SELECT COUNT(*) FROM rag_child_chunk WHERE language = 'zh-CN')
+            FROM rag_parent_chunk WHERE language = 'zh-CN'
+        """)
+        counts = await cur.fetchone()
+        if counts is None:
+            raise RuntimeError("Missing index counts")
+        docs, parents, children = counts
+        lists = resolve_ivfflat_lists(self.config.pg_ivfflat_lists, children)
+
+        if rebuild:
+            await cur.execute("DROP INDEX IF EXISTS idx_rag_child_dense_ivfflat")
+            if lists:
+                await cur.execute(sql.SQL(
+                    "CREATE INDEX idx_rag_child_dense_ivfflat ON rag_child_chunk "
+                    "USING ivfflat (dense_vec vector_cosine_ops) WITH (lists = {})"
+                ).format(sql.Literal(lists)))
+            await cur.execute("ANALYZE rag_child_chunk")
+            await cur.execute("ANALYZE rag_child_sparse_posting")
+
+        await cur.execute(
+            """
+            INSERT INTO rag_index_meta
+                (meta_key, signature, embedding_dim, doc_count, parent_count, child_count, ivfflat_lists, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+            ON CONFLICT (meta_key) DO UPDATE SET
+                signature = EXCLUDED.signature, embedding_dim = EXCLUDED.embedding_dim,
+                doc_count = EXCLUDED.doc_count, parent_count = EXCLUDED.parent_count,
+                child_count = EXCLUDED.child_count, ivfflat_lists = EXCLUDED.ivfflat_lists, updated_at = NOW()
+            """,
+            (META_KEY_ACTIVE, signature, self.config.rag_embed_dim, docs, parents, children, lists),
+        )
+        await cur.execute("DELETE FROM rag_index_meta WHERE meta_key = %s", (META_KEY_CHECKPOINT,))
+        return IndexStats(docs, parents, children, signature)
 
     async def finalize_index(
         self,
@@ -489,81 +414,13 @@ class PgVectorStore:
         *,
         rebuild_vector_index: bool = True,
     ) -> IndexStats:
-        """Count active chunks, publish `rag_index_meta`, and optionally rebuild IVFFlat cosine index."""
-        pool = await self._ensure_pool()
-        async with pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        """
-                        SELECT COUNT(DISTINCT doc_id), COUNT(*)
-                        FROM rag_parent_chunk
-                        WHERE language = 'zh-CN'
-                        """
-                    )
-                    p_row = await cur.fetchone()
-                    doc_count = int(p_row[0] or 0) if p_row else 0
-                    parent_count = int(p_row[1] or 0) if p_row else 0
+        async with self._cursor() as cur:
+            stats = await self._publish(cur, signature, rebuild_vector_index)
+        self._cached_products = None
+        return stats
 
-                    await cur.execute(
-                        "SELECT COUNT(*) FROM rag_child_chunk WHERE language = 'zh-CN'"
-                    )
-                    c_row = await cur.fetchone()
-                    child_count = int(c_row[0] or 0) if c_row else 0
-
-                    lists = resolve_ivfflat_lists(self.config.pg_ivfflat_lists, child_count)
-                    await cur.execute(
-                        """
-                        INSERT INTO rag_index_meta
-                            (meta_key, signature, embedding_dim, doc_count, parent_count, child_count, ivfflat_lists, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-                        ON CONFLICT (meta_key) DO UPDATE SET
-                            signature = EXCLUDED.signature,
-                            embedding_dim = EXCLUDED.embedding_dim,
-                            doc_count = EXCLUDED.doc_count,
-                            parent_count = EXCLUDED.parent_count,
-                            child_count = EXCLUDED.child_count,
-                            ivfflat_lists = EXCLUDED.ivfflat_lists,
-                            updated_at = NOW()
-                        """,
-                        (
-                            META_KEY_ACTIVE,
-                            signature,
-                            self.config.rag_embed_dim,
-                            doc_count,
-                            parent_count,
-                            child_count,
-                            lists,
-                        ),
-                    )
-                    await cur.execute(
-                        "DELETE FROM rag_index_meta WHERE meta_key = %s",
-                        (META_KEY_CHECKPOINT,),
-                    )
-
-            if rebuild_vector_index:
-                async with conn.transaction():
-                    async with conn.cursor() as cur:
-                        await cur.execute("DROP INDEX IF EXISTS idx_rag_child_dense_ivfflat")
-                        if child_count >= MIN_IVFFLAT_ROWS and lists > 0:
-                            await cur.execute(
-                                f"CREATE INDEX idx_rag_child_dense_ivfflat ON rag_child_chunk "
-                                f"USING ivfflat (dense_vec vector_cosine_ops) WITH (lists = {lists})"
-                            )
-                        await cur.execute("ANALYZE rag_child_chunk")
-                        await cur.execute("ANALYZE rag_child_sparse_posting")
-
-        await self.list_products(refresh=True)
-        return IndexStats(
-            doc_count=doc_count,
-            parent_count=parent_count,
-            child_count=child_count,
-            signature=signature,
-        )
-
-    def current_target_signature(self, bge_client: BgeModelsClient) -> str:
-        return build_index_signature(
-            bge_client.embedding_fingerprint(),
+    def _sizes(self) -> _ChunkSizes:
+        return _ChunkSizes(
             parent_target=self.config.rag_parent_target_chars,
             parent_max=self.config.rag_parent_max_chars,
             child_target=self.config.rag_child_target_chars,
@@ -571,53 +428,36 @@ class PgVectorStore:
             child_overlap=self.config.rag_child_overlap_chars,
         )
 
+    def current_target_signature(self, bge_client: BgeModelsClient) -> str:
+        return build_index_signature(bge_client.embedding_fingerprint(), **self._sizes())
+
+    def _chunk_documents(self, docs: Sequence[ParsedMarkdownDocument]) -> list[EncodedDocumentChunks]:
+        sizes = self._sizes()
+        return [
+            EncodedDocumentChunks(
+                doc.doc_id, doc.product, doc.title, doc.source_url, doc.content_sha256,
+                split_parent_child(doc.doc_id, doc.title, doc.body, **sizes),
+            )
+            for doc in docs
+        ]
+
     async def _encode_documents(
         self,
         docs: Sequence[ParsedMarkdownDocument],
         bge_client: BgeModelsClient,
     ) -> list[EncodedDocumentChunks]:
-        pending_parents: list[list[ParentChunk]] = []
-        all_child_texts: list[str] = []
-        for doc in docs:
-            parents = split_parent_child(
-                doc.doc_id,
-                doc.title,
-                doc.body,
-                parent_target=self.config.rag_parent_target_chars,
-                parent_max=self.config.rag_parent_max_chars,
-                child_target=self.config.rag_child_target_chars,
-                child_max=self.config.rag_child_max_chars,
-                child_overlap=self.config.rag_child_overlap_chars,
-            )
-            pending_parents.append(parents)
-            for p in parents:
-                for c in p.children:
-                    all_child_texts.append(c.content)
-
-        embeddings = await bge_client.embed(all_child_texts, is_ingest=True)
-        if embeddings is None or len(embeddings) != len(all_child_texts):
-            raise RuntimeError("BGE model server failed to encode child chunks during index refresh")
-
-        encoded_docs: list[EncodedDocumentChunks] = []
-        cursor = 0
-        for doc, parents in zip(docs, pending_parents):
-            emb_map: dict[str, EmbeddingResult] = {}
-            for p in parents:
-                for c in p.children:
-                    emb_map[c.child_id] = embeddings[cursor]
-                    cursor += 1
-            encoded_docs.append(
-                EncodedDocumentChunks(
-                    doc_id=doc.doc_id,
-                    product=doc.product,
-                    title=doc.title,
-                    source_url=doc.source_url,
-                    content_sha256=doc.content_sha256,
-                    parents=parents,
-                    child_embeddings=emb_map,
-                )
-            )
-        return encoded_docs
+        prepared = await asyncio.to_thread(self._chunk_documents, docs)
+        children = [(d, child) for d in prepared for parent in d.parents for child in parent.children]
+        if not children or any(not doc.parents for doc in prepared):
+            raise ValueError("No indexable child chunks")
+        embeddings = await bge_client.embed([child.content for _, child in children], is_ingest=True)
+        if embeddings is None or len(embeddings) != len(children):
+            raise RuntimeError("BGE failed to encode document batch")
+        for (doc, child), embedding in zip(children, embeddings, strict=True):
+            if len(embedding.dense) != self.config.rag_embed_dim:
+                raise ValueError("Document embedding dimension mismatch")
+            doc.child_embeddings[child.child_id] = embedding
+        return prepared
 
     async def rebuild_incremental(
         self,
@@ -628,68 +468,58 @@ class PgVectorStore:
         flush_window: int = 50,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> IndexStats:
-        """Incremental SHA-256 index rebuild (or full rebuild if `force_full=True` / signature changed)."""
+        """Keep the old index visible until an entire replacement is ready to commit."""
         if not docs:
             raise ValueError("No ready Chinese Markdown documents found; refusing to overwrite existing index")
+        size = max(1, flush_window)
+        total = len(docs)
+        signature = self.current_target_signature(bge_client)
 
-        target_sig = self.current_target_signature(bge_client)
-        active_sig = await self.get_active_signature()
-        can_reuse = (not force_full) and (active_sig == target_sig)
+        def report(done: int) -> None:
+            if on_progress is not None:
+                on_progress(done, total)
 
-        existing_hashes: dict[str, str] = {}
-        if can_reuse:
-            existing_hashes = await self.list_document_hashes()
-        else:
-            await self.clear_all()
+        async with self._refresh_lock:
+            if force_full or await self.get_active_signature() != signature:
+                # Unlike incremental batches, a model change must never expose mixed vectors.
+                first = await self._encode_documents(docs[:size], bge_client)
+                async with self._cursor() as cur:
+                    await cur.execute("DELETE FROM rag_parent_chunk")
+                    await self._insert_chunks(cur, first)
+                    report(len(first))
+                    for start in range(size, total, size):
+                        batch = await self._encode_documents(docs[start:start + size], bge_client)
+                        await self._insert_chunks(cur, batch)
+                        report(start + len(batch))
+                    stats = await self._publish(cur, signature, True)
+                self._cached_products = None
+                return stats
 
-        seen_ids = {d.doc_id for d in docs}
-        processed = 0
-        encoded_count = 0
-        window: list[ParsedMarkdownDocument] = []
-        eff_window = max(1, flush_window)
-
-        for doc in docs:
-            if can_reuse and existing_hashes.get(doc.doc_id) == doc.content_sha256:
-                processed += 1
-                if on_progress:
-                    on_progress(processed, len(docs))
-                continue
-            window.append(doc)
-            if len(window) >= eff_window:
-                encoded_batch = await self._encode_documents(window, bge_client)
-                await self.replace_documents(encoded_batch)
-                processed += len(window)
-                encoded_count += len(window)
-                window.clear()
-                if on_progress:
-                    on_progress(processed, len(docs))
-
-        if window:
-            encoded_batch = await self._encode_documents(window, bge_client)
-            await self.replace_documents(encoded_batch)
-            processed += len(window)
-            encoded_count += len(window)
-            window.clear()
-            if on_progress:
-                on_progress(processed, len(docs))
-
-        deleted_count = 0
-        if can_reuse and existing_hashes:
-            stale_ids = [did for did in existing_hashes if did not in seen_ids]
-            if stale_ids:
-                await self.delete_documents(stale_ids)
-                deleted_count = len(stale_ids)
-
-        need_ivfflat = (not can_reuse) or encoded_count > 0 or deleted_count > 0
-        return await self.finalize_index(target_sig, rebuild_vector_index=need_ivfflat)
+            hashes = await self.list_document_hashes()
+            changed = [doc for doc in docs if hashes.get(doc.doc_id) != doc.content_sha256]
+            stale = sorted(hashes.keys() - {doc.doc_id for doc in docs})
+            done = total - len(changed)
+            if done:
+                report(done)
+            for start in range(0, len(changed), size):
+                batch = await self._encode_documents(changed[start:start + size], bge_client)
+                await self.replace_documents(batch)
+                done += len(batch)
+                report(done)
+            if stale:
+                await self.delete_documents(stale)
+            return await self.finalize_index(signature, rebuild_vector_index=bool(changed or stale))
 
     async def refresh_single_document(
         self,
         doc: ParsedMarkdownDocument,
         bge_client: BgeModelsClient,
     ) -> IndexStats:
-        """Chunk, embed, and transactionally replace a single document, updating `rag_index_meta`."""
-        target_sig = self.current_target_signature(bge_client)
-        encoded = await self._encode_documents([doc], bge_client)
-        await self.replace_documents(encoded)
-        return await self.finalize_index(target_sig, rebuild_vector_index=False)
+        async with self._refresh_lock:
+            signature = self.current_target_signature(bge_client)
+            active = await self.get_active_signature()
+            if active and active != signature:
+                raise RuntimeError("Index configuration changed; full refresh required")
+            encoded = await self._encode_documents([doc], bge_client)
+            await self.replace_documents(encoded)
+            return await self.finalize_index(signature, rebuild_vector_index=False)

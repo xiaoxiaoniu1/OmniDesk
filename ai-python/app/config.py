@@ -1,76 +1,16 @@
 """Centralized configuration loader for OmniDesk Python AI Engine."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
 import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Mapping
 
 from dotenv import dotenv_values
 
 AI_PYTHON_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = AI_PYTHON_ROOT.parent
-
-
-def _parse_bool(raw: str | None, default: bool) -> bool:
-    if raw is None:
-        return default
-    val = raw.strip().lower()
-    if val in ("1", "true", "yes", "on"):
-        return True
-    if val in ("0", "false", "no", "off"):
-        return False
-    return default
-
-
-def _parse_int(raw: str | None, default: int) -> int:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return default
-
-
-def _parse_float(raw: str | None, default: float) -> float:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return float(raw.strip())
-    except ValueError:
-        return default
-
-
-def _parse_csv(raw: str | None, default: list[str] | None = None) -> list[str]:
-    if raw is None:
-        return list(default) if default else []
-    items: list[str] = []
-    seen: set[str] = set()
-    for part in raw.split(","):
-        cleaned = part.strip()
-        if cleaned and not cleaned.startswith("${") and cleaned not in seen:
-            seen.add(cleaned)
-            items.append(cleaned)
-    if not items and default is not None and not raw.strip():
-        return list(default)
-    return items
-
-
-def _clean_secret(raw: str | None) -> str:
-    if raw is None:
-        return ""
-    val = raw.strip()
-    if val.startswith("${") and val.endswith("}"):
-        return ""
-    return val
-
-
-def _resolve_dir(raw_path: str, base_dir: Path = AI_PYTHON_ROOT) -> Path:
-    candidate = Path(raw_path)
-    if candidate.is_absolute():
-        return candidate
-    return (base_dir / candidate).resolve()
-
 
 DEFAULT_VISION_MODELS = [
     "doubao-seed-2-1-lite-260915",
@@ -81,12 +21,12 @@ DEFAULT_VISION_MODELS = [
 
 @dataclass(slots=True)
 class AppConfig:
-    """Immutable-style runtime configuration for AI Engine services."""
+    """Typed runtime configuration for AI Engine services."""
 
     # Primary Chat LLM (DeepSeek OpenAI-compatible)
     llm_base_url: str = "https://api.deepseek.com"
     llm_model: str = "deepseek-chat"
-    llm_api_key: str = ""
+    llm_api_key: str = field(default="", repr=False)
     llm_timeout_seconds: float = 90.0
     llm_thinking_enabled: bool = True
     llm_planning_disable_thinking: bool = True
@@ -95,27 +35,27 @@ class AppConfig:
     llm_fallback_enabled: bool = False
     llm_fallback_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
     llm_fallback_model: str = "deepseek-v4-1-flash-261017"
-    llm_fallback_api_keys: list[str] = field(default_factory=list)
+    llm_fallback_api_keys: list[str] = field(default_factory=list, repr=False)
     llm_fallback_cooldown_seconds: float = 120.0
     llm_fallback_timeout_seconds: float = 90.0
 
     # Vision Multimodal LLM (Volcengine Ark model fallback chain)
     vision_llm_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
     vision_llm_models: list[str] = field(default_factory=lambda: list(DEFAULT_VISION_MODELS))
-    vision_llm_api_key: str = ""
+    vision_llm_api_key: str = field(default="", repr=False)
     vision_llm_timeout_seconds: float = 60.0
     vision_batch_size: int = 4
 
     # RAGAS Judge (independent credentials)
     ragas_judge_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
     ragas_judge_model: str = "doubao-seed-2-1-pro-260915"
-    ragas_judge_api_key: str = ""
+    ragas_judge_api_key: str = field(default="", repr=False)
     ragas_judge_mode: str = "json"
     ragas_judge_disable_thinking: bool = True
     ragas_cache_dir: Path = field(default_factory=lambda: REPO_ROOT / "data" / "ragas" / "cache")
 
     # PostgreSQL + pgvector
-    pg_dsn: str = "postgresql://rag_user:rag_password@127.0.0.1:15432/customer_service_rag"
+    pg_dsn: str = field(default="postgresql://rag_user:rag_password@127.0.0.1:15432/customer_service_rag", repr=False)
     pg_max_pool_size: int = 10
     pg_ivfflat_lists: int = 0
     pg_ivfflat_probes: int = 10
@@ -151,11 +91,11 @@ class AppConfig:
     rag_query_rewrite_enabled: bool = True
 
     # Knowledge cache & Qiniu Kodo sync
-    knowledge_source_dir: Path = field(default_factory=lambda: (AI_PYTHON_ROOT / "../data/knowledge-cache").resolve())
+    knowledge_source_dir: Path = field(default_factory=lambda: REPO_ROOT / "data" / "knowledge-cache")
     knowledge_object_prefix: str = "knowledge/feishu/v1/"
     qiniu_kodo_enabled: bool = False
-    qiniu_kodo_access_key: str = ""
-    qiniu_kodo_secret_key: str = ""
+    qiniu_kodo_access_key: str = field(default="", repr=False)
+    qiniu_kodo_secret_key: str = field(default="", repr=False)
     qiniu_kodo_bucket: str = "zhinengkefu"
     qiniu_kodo_region: str = "z2"
     qiniu_kodo_domain: str = ""
@@ -185,135 +125,76 @@ class AppConfig:
         return self.rag_models_base_url.rstrip("/") + "/v1/embeddings"
 
 
+# Other count/size settings are positive integers.
+_MINIMUM = {
+    "pg_ivfflat_lists": 0,
+    "rag_parent_target_chars": 100,
+    "rag_parent_max_chars": 200,
+    "rag_child_target_chars": 50,
+    "rag_child_max_chars": 80,
+    "rag_child_overlap_chars": 0,
+    "agent_history_char_budget": 500,
+    "agent_message_max_length": 200,
+    "intent_llm_max_tokens": 32,
+}
+_FLAGS = {"true": True, "yes": True, "on": True, "1": True,
+          "false": False, "no": False, "off": False, "0": False}
+
+
+def _parse_setting(name: str, raw: str, default: object) -> object:
+    """Use the declared default as the type and fallback for an environment override."""
+    if not raw:
+        return default
+    if isinstance(default, bool):
+        return _FLAGS.get(raw.lower(), default)
+    if isinstance(default, int):
+        value = int(raw)
+        if name == "ai_grpc_port":
+            return value if 0 <= value <= 65535 else default
+        return max(_MINIMUM.get(name, 1), value)
+    if isinstance(default, float):
+        number = float(raw)
+        if not math.isfinite(number) or (name.endswith("_timeout_seconds") and number <= 0):
+            return default
+        return number
+    if isinstance(default, list):
+        values = (part.strip() for part in raw.split(","))
+        return list(dict.fromkeys(v for v in values if v and not v.startswith("${"))) or default
+    if isinstance(default, Path):
+        path = Path(raw)
+        return path if path.is_absolute() else (AI_PYTHON_ROOT / path).resolve()
+    if name.endswith("_base_url"):
+        return raw.rstrip("/")
+    if name == "ragas_judge_mode":
+        return raw.lower() if raw.lower() in {"json", "md_json"} else default
+    if name.endswith("_key") and raw.startswith("${") and raw.endswith("}"):
+        return ""
+    return raw
+
+
 def load_config(
     environ: Mapping[str, str] | None = None,
     *,
     load_dotenv_files: bool = True,
     extra_dotenv_paths: list[Path] | None = None,
 ) -> AppConfig:
-    """Load configuration from `../.env`, `.env`, and environment variables.
-
-    Precedence (lowest to highest):
-    1. Repo root `../.env`
-    2. Local `ai-python/.env` (and any `extra_dotenv_paths`)
-    3. Explicit `environ` mapping (defaults to `os.environ`)
-    """
+    """Overlay repo, service, cwd and extra dotenv files, then the selected environment."""
     merged: dict[str, str] = {}
     if load_dotenv_files:
-        dotenv_candidates = [
-            REPO_ROOT / ".env",
-            AI_PYTHON_ROOT / ".env",
-        ]
-        cwd_env = Path.cwd() / ".env"
-        if cwd_env not in dotenv_candidates:
-            dotenv_candidates.append(cwd_env)
-        if extra_dotenv_paths:
-            dotenv_candidates.extend(extra_dotenv_paths)
-        for env_path in dotenv_candidates:
-            if env_path.is_file():
-                for key, val in dotenv_values(env_path).items():
-                    if key and val is not None:
-                        merged[key] = val
+        paths = [REPO_ROOT / ".env", AI_PYTHON_ROOT / ".env", Path.cwd() / ".env"]
+        for path in [*dict.fromkeys(paths), *(extra_dotenv_paths or [])]:
+            if path.is_file():
+                merged.update((k, v) for k, v in dotenv_values(path).items() if v is not None)
+    merged.update(os.environ if environ is None else environ)
 
-    active_env = os.environ if environ is None else environ
-    for key, val in active_env.items():
-        if val is not None:
-            merged[key] = val
-
-    def get(name: str, default: str = "") -> str:
-        raw = merged.get(name)
-        if raw is None or raw == "":
-            return default
-        return raw.strip()
-
-    rag_models_base = get("RAG_MODELS_BASE_URL", "http://127.0.0.1:18080").rstrip("/")
-    judge_mode = get("RAGAS_JUDGE_MODE", "json").lower()
-    if judge_mode not in ("json", "md_json"):
-        judge_mode = "json"
-
-    raw_source_dir = get("KNOWLEDGE_SOURCE_DIR", "../data/knowledge-cache")
-    raw_cache_dir = get("RAGAS_CACHE_DIR", str(REPO_ROOT / "data" / "ragas" / "cache"))
-
-    vision_models = _parse_csv(merged.get("VISION_LLM_MODELS"), default=DEFAULT_VISION_MODELS)
-    if not vision_models:
-        vision_models = list(DEFAULT_VISION_MODELS)
-
-    return AppConfig(
-        llm_base_url=get("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/"),
-        llm_model=get("LLM_MODEL", "deepseek-chat"),
-        llm_api_key=_clean_secret(merged.get("LLM_API_KEY")),
-        llm_timeout_seconds=_parse_float(merged.get("LLM_TIMEOUT_SECONDS"), 90.0),
-        llm_thinking_enabled=_parse_bool(merged.get("LLM_THINKING_ENABLED"), True),
-        llm_planning_disable_thinking=_parse_bool(merged.get("LLM_PLANNING_DISABLE_THINKING"), True),
-        llm_fallback_enabled=_parse_bool(merged.get("LLM_FALLBACK_ENABLED"), False),
-        llm_fallback_base_url=get("LLM_FALLBACK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3").rstrip("/"),
-        llm_fallback_model=get("LLM_FALLBACK_MODEL", "deepseek-v4-1-flash-261017"),
-        llm_fallback_api_keys=_parse_csv(merged.get("LLM_FALLBACK_API_KEYS")),
-        llm_fallback_cooldown_seconds=_parse_float(merged.get("LLM_FALLBACK_COOLDOWN_SECONDS"), 120.0),
-        llm_fallback_timeout_seconds=_parse_float(merged.get("LLM_FALLBACK_TIMEOUT_SECONDS"), 90.0),
-        vision_llm_base_url=get("VISION_LLM_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3").rstrip("/"),
-        vision_llm_models=vision_models,
-        vision_llm_api_key=_clean_secret(merged.get("VISION_LLM_API_KEY")),
-        vision_llm_timeout_seconds=_parse_float(merged.get("VISION_LLM_TIMEOUT_SECONDS"), 60.0),
-        vision_batch_size=max(1, _parse_int(merged.get("VISION_BATCH_SIZE"), 4)),
-        ragas_judge_base_url=get("RAGAS_JUDGE_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3").rstrip("/"),
-        ragas_judge_model=get("RAGAS_JUDGE_MODEL", "doubao-seed-2-1-pro-260915"),
-        ragas_judge_api_key=_clean_secret(merged.get("RAGAS_JUDGE_API_KEY")),
-        ragas_judge_mode=judge_mode,
-        ragas_judge_disable_thinking=_parse_bool(merged.get("RAGAS_JUDGE_DISABLE_THINKING"), True),
-        ragas_cache_dir=_resolve_dir(raw_cache_dir),
-        pg_dsn=get("PG_DSN", "postgresql://rag_user:rag_password@127.0.0.1:15432/customer_service_rag"),
-        pg_max_pool_size=max(1, _parse_int(merged.get("PG_MAX_POOL_SIZE"), 10)),
-        pg_ivfflat_lists=max(0, _parse_int(merged.get("PG_IVFFLAT_LISTS"), 0)),
-        pg_ivfflat_probes=max(1, _parse_int(merged.get("PG_IVFFLAT_PROBES"), 10)),
-        rag_models_base_url=rag_models_base,
-        rag_embed_model=get("RAG_EMBED_MODEL", "BAAI/bge-m3"),
-        rag_embed_dim=max(1, _parse_int(merged.get("RAG_EMBED_DIM"), 1024)),
-        rag_embed_batch_size=max(1, _parse_int(merged.get("RAG_EMBED_BATCH_SIZE"), 32)),
-        rag_embed_timeout_seconds=_parse_float(merged.get("RAG_EMBED_TIMEOUT_SECONDS"), 5.0),
-        rag_embed_ingest_timeout_seconds=_parse_float(merged.get("RAG_EMBED_INGEST_TIMEOUT_SECONDS"), 60.0),
-        rag_sparse_min_weight=_parse_float(merged.get("RAG_SPARSE_MIN_WEIGHT"), 0.05),
-        rag_sparse_max_terms=max(1, _parse_int(merged.get("RAG_SPARSE_MAX_TERMS"), 256)),
-        rag_rerank_model=get("RAG_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
-        rag_rerank_max_candidates=max(1, _parse_int(merged.get("RAG_RERANK_MAX_CANDIDATES"), 12)),
-        rag_rerank_timeout_seconds=_parse_float(merged.get("RAG_RERANK_TIMEOUT_SECONDS"), 5.0),
-        rag_top_k=max(1, _parse_int(merged.get("RAG_TOP_K"), 5)),
-        rag_candidate_top_k=max(1, _parse_int(merged.get("RAG_CANDIDATE_TOP_K"), 20)),
-        rag_dense_top_k=max(1, _parse_int(merged.get("RAG_DENSE_TOP_K"), 30)),
-        rag_sparse_top_k=max(1, _parse_int(merged.get("RAG_SPARSE_TOP_K"), 30)),
-        rag_similarity_threshold=_parse_float(merged.get("RAG_SIMILARITY_THRESHOLD"), 0.38),
-        rag_dense_weight=_parse_float(merged.get("RAG_DENSE_WEIGHT"), 0.65),
-        rag_sparse_weight=_parse_float(merged.get("RAG_SPARSE_WEIGHT"), 0.35),
-        rag_sparse_norm_floor=_parse_float(merged.get("RAG_SPARSE_NORM_FLOOR"), 0.50),
-        rag_second_child_bonus=_parse_float(merged.get("RAG_SECOND_CHILD_BONUS"), 0.10),
-        rag_parent_target_chars=max(100, _parse_int(merged.get("RAG_PARENT_TARGET_CHARS"), 1000)),
-        rag_parent_max_chars=max(200, _parse_int(merged.get("RAG_PARENT_MAX_CHARS"), 1400)),
-        rag_child_target_chars=max(50, _parse_int(merged.get("RAG_CHILD_TARGET_CHARS"), 300)),
-        rag_child_max_chars=max(80, _parse_int(merged.get("RAG_CHILD_MAX_CHARS"), 400)),
-        rag_child_overlap_chars=max(0, _parse_int(merged.get("RAG_CHILD_OVERLAP_CHARS"), 50)),
-        rag_query_rewrite_enabled=_parse_bool(merged.get("RAG_QUERY_REWRITE_ENABLED"), True),
-        knowledge_source_dir=_resolve_dir(raw_source_dir),
-        knowledge_object_prefix=get("KNOWLEDGE_OBJECT_PREFIX", "knowledge/feishu/v1/"),
-        qiniu_kodo_enabled=_parse_bool(merged.get("QINIU_KODO_ENABLED"), False),
-        qiniu_kodo_access_key=_clean_secret(merged.get("QINIU_KODO_ACCESS_KEY")),
-        qiniu_kodo_secret_key=_clean_secret(merged.get("QINIU_KODO_SECRET_KEY")),
-        qiniu_kodo_bucket=get("QINIU_KODO_BUCKET", "zhinengkefu"),
-        qiniu_kodo_region=get("QINIU_KODO_REGION", "z2"),
-        qiniu_kodo_domain=get("QINIU_KODO_DOMAIN", ""),
-        qiniu_kodo_allow_http=_parse_bool(merged.get("QINIU_KODO_ALLOW_HTTP"), False),
-        go_tool_grpc_addr=get("GO_TOOL_GRPC_ADDR", "127.0.0.1:50052"),
-        ai_grpc_host=get("AI_GRPC_HOST", "0.0.0.0"),
-        ai_grpc_port=_parse_int(merged.get("AI_GRPC_PORT"), 50051),
-        agent_max_steps=max(1, _parse_int(merged.get("AGENT_MAX_STEPS"), 3)),
-        agent_max_tool_calls_per_step=max(1, _parse_int(merged.get("AGENT_MAX_TOOL_CALLS_PER_STEP"), 3)),
-        agent_tool_timeout_seconds=_parse_float(merged.get("AGENT_TOOL_TIMEOUT_SECONDS"), 8.0),
-        agent_history_char_budget=max(500, _parse_int(merged.get("AGENT_HISTORY_CHAR_BUDGET"), 12000)),
-        agent_message_max_length=max(200, _parse_int(merged.get("AGENT_MESSAGE_MAX_LENGTH"), 4000)),
-        intent_rule_fast_path_enabled=_parse_bool(merged.get("INTENT_RULE_FAST_PATH_ENABLED"), True),
-        intent_bert_enabled=_parse_bool(merged.get("INTENT_BERT_ENABLED"), True),
-        intent_bert_timeout_seconds=_parse_float(merged.get("INTENT_BERT_TIMEOUT_SECONDS"), 0.6),
-        intent_bert_domain_threshold=_parse_float(merged.get("INTENT_BERT_DOMAIN_THRESHOLD"), 0.70),
-        intent_bert_general_threshold=_parse_float(merged.get("INTENT_BERT_GENERAL_THRESHOLD"), 0.30),
-        intent_llm_timeout_seconds=_parse_float(merged.get("INTENT_LLM_TIMEOUT_SECONDS"), 2.5),
-        intent_llm_max_tokens=max(32, _parse_int(merged.get("INTENT_LLM_MAX_TOKENS"), 80)),
-    )
+    config = AppConfig()
+    for setting in fields(config):
+        name = setting.name
+        raw = merged.get(name.upper())
+        if raw is not None:
+            try:
+                value = _parse_setting(name, raw.strip(), getattr(config, name))
+            except ValueError:
+                continue  # Keep this field's default for malformed numeric overrides.
+            setattr(config, name, value)
+    return config

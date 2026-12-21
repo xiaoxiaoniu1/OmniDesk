@@ -3,17 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from typing import Any, Required, TypedDict
 from urllib.parse import quote
-import uuid
 
 import httpx
+import qiniu
 
 from app.config import AppConfig
 from app.rag.chunker import (
@@ -51,11 +56,11 @@ def compute_qiniu_etag(raw_bytes: bytes) -> str:
     if len(raw_bytes) <= _QINIU_BLOCK_SIZE:
         digest = b"\x16" + hashlib.sha1(raw_bytes).digest()
     else:
-        block_digests = [
-            hashlib.sha1(raw_bytes[offset : offset + _QINIU_BLOCK_SIZE]).digest()
-            for offset in range(0, len(raw_bytes), _QINIU_BLOCK_SIZE)
-        ]
-        digest = b"\x96" + hashlib.sha1(b"".join(block_digests)).digest()
+        tree = hashlib.sha1()
+        data = memoryview(raw_bytes)
+        for offset in range(0, len(data), _QINIU_BLOCK_SIZE):
+            tree.update(hashlib.sha1(data[offset:offset + _QINIU_BLOCK_SIZE]).digest())
+        digest = b"\x96" + tree.digest()
     return base64.urlsafe_b64encode(digest).decode("ascii")
 
 
@@ -75,7 +80,7 @@ class KnowledgeDocDetail:
 
 
 def _iso_utc(ts: float) -> str:
-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _validate_relative_key(key: str) -> str:
@@ -87,13 +92,59 @@ def _validate_relative_key(key: str) -> str:
         or "#" in cleaned
         or any(ord(c) < 32 for c in cleaned)
     ):
-        raise ValueError(f"Invalid knowledge document key: {key!r}")
+        raise ValueError("Invalid knowledge document key")
     parts = cleaned.split("/")
-    if any(not p or p in (".", "..") for p in parts):
-        raise ValueError(f"Unsafe path segments in knowledge document key: {key!r}")
+    if any(not p or p.startswith(".") for p in parts) or parts[0] == "blobs":
+        raise ValueError("Unsafe knowledge document path")
     if not cleaned.endswith(".md"):
         cleaned = f"{cleaned}.md"
     return cleaned
+
+
+class _ManifestEntry(TypedDict, total=False):
+    key: Required[str]
+    path: Required[str]
+    etag: str
+    content_sha256: str
+    file_sha256: str
+
+
+@contextmanager
+def _stage(target: Path, data: bytes) -> Iterator[Path]:
+    """Stage beside the target so replace is atomic and scans never see partial Markdown."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=target.parent, prefix=".staged-", delete=False) as temp:
+        path = Path(temp.name)
+        try:
+            temp.write(data)
+            temp.close()
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    payload = json.loads(path.read_bytes())
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid snapshot manifest")
+    return payload
+
+
+def _read_detail(key: str, path: Path) -> KnowledgeDocDetail:
+    with path.open("rb") as source:
+        data = source.read()
+        modified = os.fstat(source.fileno()).st_mtime
+    raw = data.decode("utf-8")
+    doc = parse_markdown_document(raw, key=key)
+    return KnowledgeDocDetail(
+        key=key,
+        doc_id=doc.doc_id if doc else path.stem,
+        title=doc.title if doc else path.stem,
+        product=doc.product if doc else "",
+        source_url=doc.source_url if doc else "",
+        content=doc.body if doc else raw,
+        size=len(data), updated_at=_iso_utc(modified), etag=compute_qiniu_etag(data),
+    )
 
 
 class KodoSyncManager:
@@ -101,6 +152,10 @@ class KodoSyncManager:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        # Mutations run in worker threads. Cancellation of the waiter cannot release
+        # the writer lock while a synchronous SDK upload is still in progress.
+        self._writer = Lock()
+        self._write_queue = asyncio.Lock()
         self.root_dir = Path(config.knowledge_source_dir).resolve()
         self.object_prefix = config.knowledge_object_prefix.strip()
         if self.object_prefix and not self.object_prefix.endswith("/"):
@@ -123,92 +178,67 @@ class KodoSyncManager:
         root = self._ensure_root()
         candidate = (root / rel_path).resolve()
         if not candidate.is_relative_to(root):
-            raise ValueError(f"Document path escapes knowledge source directory: {rel_path}")
+            raise ValueError("Document path escapes knowledge source directory")
         return candidate
 
-    def _read_snapshot_manifest(self) -> tuple[Path | None, dict[str, dict[str, Any]]]:
-        """Read `current.json` snapshot manifest if present in the local knowledge cache root."""
-        root = self._ensure_root()
-        pointer = root / "current.json"
+    def _read_snapshot_manifest(self) -> tuple[Path | None, dict[str, _ManifestEntry]]:
+        pointer = self._safe_resolve_under_root("current.json")
         if not pointer.is_file():
             return None, {}
-        try:
-            data = json.loads(pointer.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                return None, {}
-            run_name = str(data.get("directory") or "").strip()
-            if not run_name:
-                return None, {}
-            snapshot_dir = (root / run_name).resolve()
-            if not snapshot_dir.is_relative_to(root) or not snapshot_dir.is_dir():
-                return None, {}
-            docs = data.get("documents")
-            if not isinstance(docs, list):
-                manifest_file = snapshot_dir / "manifest.json"
-                if manifest_file.is_file():
-                    m_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-                    docs = m_data.get("documents") if isinstance(m_data, dict) else []
-            entries: dict[str, dict[str, Any]] = {}
-            if isinstance(docs, list):
-                for row in docs:
-                    if isinstance(row, dict) and row.get("key") and row.get("path"):
-                        entries[str(row["key"])] = dict(row)
-            return snapshot_dir, entries
-        except Exception as exc:
-            logger.warning("Failed to parse current.json manifest errorType=%s", type(exc).__name__)
-            return None, {}
+        data = _read_json(pointer)
+        directory = data.get("directory")
+        if not isinstance(directory, str) or not directory:
+            raise ValueError("Missing snapshot directory")
+        snapshot = self._safe_resolve_under_root(directory)
+        docs = data.get("documents")
+        if docs is None:
+            manifest = self._safe_resolve_under_root(snapshot / "manifest.json")
+            docs = _read_json(manifest).get("documents", [])
+        if not isinstance(docs, list):
+            raise ValueError("Invalid snapshot document list")
+        entries: dict[str, _ManifestEntry] = {}
+        for row in docs:
+            if isinstance(row, dict) and isinstance(row.get("key"), str) and isinstance(row.get("path"), str):
+                entries[row["key"]] = row
+        return snapshot, entries
 
-    def _discover_local_files(self) -> dict[str, tuple[Path, str]]:
-        """Return ordered mapping `key -> (file_path, etag)` combining snapshot manifest and direct `.md` files."""
+    def _discover_local_files(self) -> dict[str, Path]:
         root = self._ensure_root()
-        snapshot_dir, manifest_map = self._read_snapshot_manifest()
-        discovered: dict[str, tuple[Path, str]] = {}
-        claimed_paths: set[Path] = set()
+        snapshot, manifest = self._read_snapshot_manifest()
+        files: dict[str, Path] = {}
+        if snapshot is not None:
+            for key, row in manifest.items():
+                path = self._safe_resolve_under_root(snapshot / row["path"])
+                if path.is_file() and ".history" not in path.relative_to(root).parts:
+                    files[key] = path
+        claimed = set(files.values())
+        for directory, dirs, names in os.walk(root):
+            parent = Path(directory)
+            dirs[:] = [
+                name for name in dirs
+                if not name.startswith(".") and name != "blobs" and parent / name != snapshot
+                and not (name.startswith("run-") and len(name) == 36)
+            ]
+            for name in names:
+                path = parent / name
+                if name.endswith(".md") and not name.startswith(".") and not path.is_symlink() and path not in claimed:
+                    files.setdefault(path.relative_to(root).as_posix(), path)
+        return dict(sorted(files.items()))
 
-        if snapshot_dir is not None:
-            for key, row in manifest_map.items():
-                rel = str(row.get("path") or "")
-                if not rel:
-                    continue
-                file_path = (snapshot_dir / rel).resolve()
-                if file_path.is_relative_to(root) and file_path.is_file():
-                    etag = str(row.get("etag") or row.get("file_sha256") or "")
-                    discovered[key] = (file_path, etag)
-                    claimed_paths.add(file_path)
-
-        # Also scan direct `.md` files stored inside root_dir (excluding internal run-*/blobs/.history dirs)
-        for md_file in sorted(root.rglob("*.md")):
-            resolved = md_file.resolve()
-            if resolved in claimed_paths or not resolved.is_relative_to(root):
-                continue
-            rel_parts = resolved.relative_to(root).parts
-            if not rel_parts:
-                continue
-            top = rel_parts[0]
-            if top == "blobs" or top.startswith(".") or (top.startswith("run-") and len(top) == 36):
-                continue
-            rel_key = "/".join(rel_parts)
-            if rel_key not in discovered:
-                discovered[rel_key] = (resolved, "")
-
-        return dict(sorted(discovered.items(), key=lambda item: item[0]))
-
-    def _resolve_existing_file(self, key: str) -> tuple[str, Path, str]:
-        norm_key = _validate_relative_key(key)
-        catalog = self._discover_local_files()
-        if norm_key in catalog:
-            path, etag = catalog[norm_key]
-            return norm_key, path, etag
-        # Also allow looking up with or without object_prefix
-        if self.object_prefix and not norm_key.startswith(self.object_prefix):
-            prefixed = self.object_prefix + norm_key
-            if prefixed in catalog:
-                path, etag = catalog[prefixed]
-                return prefixed, path, etag
-        direct_path = self._safe_resolve_under_root(norm_key)
-        if direct_path.is_file():
-            return norm_key, direct_path, ""
-        raise FileNotFoundError(f"Knowledge document not found: {norm_key}")
+    def _target(self, key: str) -> tuple[str, Path]:
+        """Resolve aliases consistently for reads, optimistic writes and refresh."""
+        key = _validate_relative_key(key)
+        snapshot, manifest = self._read_snapshot_manifest()
+        candidates = [key]
+        if self.object_prefix and not key.startswith(self.object_prefix):
+            candidates.append(self.object_prefix + key)
+        for candidate in candidates:
+            if snapshot is not None and candidate in manifest:
+                return candidate, self._safe_resolve_under_root(snapshot / manifest[candidate]["path"])
+            path = self._safe_resolve_under_root(candidate)
+            if path.is_file():
+                return candidate, path
+        return key, self._safe_resolve_under_root(key)
 
     def list_documents(
         self,
@@ -217,100 +247,39 @@ class KodoSyncManager:
         limit: int = 20,
         prefix: str = "",
     ) -> tuple[list[KnowledgeDocSummary], str, bool]:
-        """List local knowledge documents with cursor/offset pagination and prefix/keyword filtering."""
-        eff_limit = max(1, min(200, int(limit or 20)))
-        catalog = self._discover_local_files()
-        filter_str = (prefix or "").strip().lower()
-        terms = [t for t in filter_str.split() if t]
-
-        summaries: list[KnowledgeDocSummary] = []
-        for key, (file_path, etag) in catalog.items():
+        limit = min(200, max(1, limit or 20))
+        marker = marker.strip()
+        offset = 0
+        if marker.startswith("offset:"):
+            value = marker.removeprefix("offset:")
+            offset = int(value) if value.isdecimal() else 0
+            marker = ""
+        terms = prefix.casefold().split()
+        page: list[KnowledgeDocSummary] = []
+        for key, path in self._discover_local_files().items():
+            if key <= marker:
+                continue
             try:
-                raw_bytes = file_path.read_bytes()
-                raw = raw_bytes.decode("utf-8")
-                stat = file_path.stat()
-                parsed = parse_markdown_document(raw, key=key, strict_hash=False)
-                doc_id = parsed.doc_id if parsed else file_path.stem
-                title = parsed.title if parsed else file_path.stem
-                product = parsed.product if parsed else ""
-                eff_etag = etag or compute_qiniu_etag(raw_bytes)
-                if terms:
-                    haystack = f"{key} {doc_id} {title} {product}".lower()
-                    if not all(term in haystack for term in terms):
-                        continue
-                summaries.append(
-                    KnowledgeDocSummary(
-                        key=key,
-                        doc_id=doc_id,
-                        title=title,
-                        product=product,
-                        size=stat.st_size,
-                        updated_at=_iso_utc(stat.st_mtime),
-                        etag=eff_etag,
-                    )
-                )
-            except Exception as exc:
-                logger.warning("Skipping unreadable markdown file path=%s errorType=%s", file_path.name, type(exc).__name__)
-
-        start_idx = 0
-        clean_marker = (marker or "").strip()
-        if clean_marker:
-            if clean_marker.startswith("offset:"):
-                try:
-                    start_idx = max(0, int(clean_marker.split(":", 1)[1]))
-                except ValueError:
-                    start_idx = 0
-            else:
-                for idx, item in enumerate(summaries):
-                    if item.key > clean_marker:
-                        start_idx = idx
-                        break
-                else:
-                    start_idx = len(summaries)
-
-        page = summaries[start_idx : start_idx + eff_limit]
-        has_more = (start_idx + eff_limit) < len(summaries)
-        next_marker = page[-1].key if (has_more and page) else ""
-        return page, next_marker, has_more
+                doc = _read_detail(key, path)
+            except (OSError, ValueError) as exc:
+                logger.warning("Unreadable knowledge document", extra={"error_type": type(exc).__name__})
+                continue
+            searchable = f"{key} {doc.doc_id} {doc.title} {doc.product}".casefold()
+            if not all(term in searchable for term in terms):
+                continue
+            if offset:
+                offset -= 1
+                continue
+            if len(page) == limit:
+                return page, page[-1].key, True
+            page.append(KnowledgeDocSummary(key, doc.doc_id, doc.title, doc.product, doc.size, doc.updated_at, doc.etag))
+        return page, "", False
 
     def get_document(self, key: str) -> KnowledgeDocDetail:
-        """Read a single knowledge document's metadata, body, and canonical ETag."""
-        resolved_key, file_path, manifest_etag = self._resolve_existing_file(key)
-        raw_bytes = file_path.read_bytes()
-        raw = raw_bytes.decode("utf-8")
-        stat = file_path.stat()
-        parsed = parse_markdown_document(raw, key=resolved_key, strict_hash=False)
-        eff_etag = manifest_etag or compute_qiniu_etag(raw_bytes)
-        return KnowledgeDocDetail(
-            key=resolved_key,
-            doc_id=parsed.doc_id if parsed else file_path.stem,
-            title=parsed.title if parsed else file_path.stem,
-            product=parsed.product if parsed else "",
-            source_url=parsed.source_url if parsed else "",
-            content=parsed.body if parsed else raw,
-            size=stat.st_size,
-            updated_at=_iso_utc(stat.st_mtime),
-            etag=eff_etag,
-        )
+        return _read_detail(*self._target(key))
 
     def _history_backup_rel_key(self, norm_key: str, old_etag: str) -> str:
-        safe_etag = (old_etag or "prev").replace("/", "_").replace("\\", "_")
-        key_hash = sha256_hex(norm_key)
-        if self.object_prefix:
-            prefix_base = self.object_prefix.rstrip("/")
-            return f"{prefix_base}.history/{key_hash}/{safe_etag}.md"
-        return f".history/{key_hash}/{safe_etag}.md"
-
-    def _archive_local_history(self, norm_key: str, old_etag: str, old_bytes: bytes) -> Path:
-        root = self._ensure_root()
-        safe_etag = (old_etag or "prev").replace("/", "_").replace("\\", "_")
-        backup_path = (root / ".history" / sha256_hex(norm_key) / f"{safe_etag}.md").resolve()
-        if not backup_path.is_relative_to(root):
-            raise ValueError("Unsafe history backup path")
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        if not backup_path.exists():
-            backup_path.write_bytes(old_bytes)
-        return backup_path
+        return f"{self.object_prefix.rstrip('/')}.history/{sha256_hex(norm_key)}/{old_etag}.md"
 
     async def save_document(
         self,
@@ -321,221 +290,179 @@ class KodoSyncManager:
         product: str = "",
         expected_etag: str = "",
     ) -> KnowledgeDocDetail:
-        """Save or update a Markdown document with optional ETag CAS check and `.history/` backup."""
-        norm_key = _validate_relative_key(key)
-        if not content or not content.strip():
-            raise ValueError("Document content must not be empty")
-        if len(content.encode("utf-8")) > 2 * 1024 * 1024:
-            raise ValueError("Document content exceeds 2 MiB limit")
+        if not content.strip() or len(content.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("Document must contain 1 byte to 2 MiB of UTF-8 text")
+        async with self._write_queue:
+            return await asyncio.to_thread(self._save, key, content, title, product, expected_etag.strip())
 
-        existing_bytes: bytes | None = None
-        existing_raw: str | None = None
-        current_etag = ""
-        target_path: Path
-        snapshot_dir, manifest_map = self._read_snapshot_manifest()
-        if snapshot_dir is not None and norm_key in manifest_map:
-            rel = str(manifest_map[norm_key]["path"])
-            target_path = (snapshot_dir / rel).resolve()
-            if not target_path.is_relative_to(self._ensure_root()):
-                raise ValueError("Unsafe manifest path")
-            if target_path.is_file():
-                existing_bytes = target_path.read_bytes()
-                existing_raw = existing_bytes.decode("utf-8")
-                current_etag = str(manifest_map[norm_key].get("etag") or "") or compute_qiniu_etag(existing_bytes)
-        else:
-            target_path = self._safe_resolve_under_root(norm_key)
-            if target_path.is_file():
-                existing_bytes = target_path.read_bytes()
-                existing_raw = existing_bytes.decode("utf-8")
-                current_etag = compute_qiniu_etag(existing_bytes)
+    def _save(
+        self, key: str, content: str, title: str, product: str, expected: str,
+    ) -> KnowledgeDocDetail:
+        with self._writer:
+            key, target = self._target(key)
+            old = target.read_bytes() if target.is_file() else None
+            etag = compute_qiniu_etag(old) if old is not None else ""
+            if expected and expected != etag:
+                raise KnowledgeETagMismatchError("Local document version changed")
+            if expected and self.kodo_configured:
+                self._check_remote(key, expected)
 
-        clean_expected = (expected_etag or "").strip()
-        if clean_expected:
-            if existing_bytes is None or current_etag != clean_expected:
-                raise KnowledgeETagMismatchError("文档已被其他人更新，请刷新加载最新版本后再保存")
-            if self.kodo_configured:
-                remote_etag = await asyncio.to_thread(self._stat_kodo_etag_sync, norm_key)
-                if remote_etag and remote_etag != clean_expected:
-                    raise KnowledgeETagMismatchError("云端文档版本已变更，请刷新加载最新版本后再保存")
+            rendered = render_markdown_with_frontmatter(
+                content, existing_raw=old.decode("utf-8") if old is not None else None,
+                key=key, title=title, product=product,
+            )
+            doc = parse_markdown_document(rendered, key=key, strict_hash=True)
+            if doc is None or not doc.body.strip():
+                raise ValueError("Saved document failed zh-CN ready validation")
 
-        rendered = render_markdown_with_frontmatter(
-            content,
-            existing_raw=existing_raw,
-            key=norm_key,
-            title=title,
-            product=product,
-        )
-        parsed = parse_markdown_document(rendered, key=norm_key, strict_hash=True)
-        if parsed is None:
-            raise ValueError("Saved document failed zh-CN ready validation")
+            if old is not None:
+                backup = self._safe_resolve_under_root(f".history/{sha256_hex(key)}/{etag}.md")
+                if not backup.exists():
+                    with _stage(backup, old) as staged:
+                        staged.replace(backup)
+                elif backup.read_bytes() != old:
+                    raise RuntimeError("History backup content mismatch")
+                if self.kodo_configured:
+                    self._upload_to_kodo_sync(backup, self._history_backup_rel_key(key, etag))
 
-        # 覆盖旧文档前，自动将上一版完整 Markdown 备份至 .history/<sha256(key)>/<old_etag>.md
-        if existing_bytes is not None:
-            backup_file = self._archive_local_history(norm_key, current_etag, existing_bytes)
-            if self.kodo_configured:
-                backup_remote_key = self._history_backup_rel_key(norm_key, current_etag)
-                await asyncio.to_thread(self._upload_to_kodo_sync, backup_file, backup_remote_key)
+            data = rendered.encode("utf-8")
+            with _stage(target, data) as staged:
+                if self.kodo_configured:
+                    # Go holds its write lease. Recheck after archiving, before publishing.
+                    if expected:
+                        self._check_remote(key, expected)
+                    self._upload_to_kodo_sync(staged, key)
+                staged.replace(target)
+            self._update_manifest(key, data, doc.content_sha256)
+            return _read_detail(key, target)
 
-        rendered_bytes = rendered.encode("utf-8")
-        new_etag = compute_qiniu_etag(rendered_bytes)
-
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.parent / f".tmp-{uuid.uuid4().hex}.md"
-        try:
-            tmp_path.write_bytes(rendered_bytes)
-            tmp_path.replace(target_path)
-        finally:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-
-        # Update snapshot manifest hashes & ETag if managed by current.json
-        if snapshot_dir is not None and norm_key in manifest_map:
-            file_hash = sha256_hex(rendered_bytes)
-            manifest_map[norm_key]["etag"] = new_etag
-            manifest_map[norm_key]["content_sha256"] = parsed.content_sha256
-            manifest_map[norm_key]["file_sha256"] = file_hash
-            self._rewrite_snapshot_manifest(snapshot_dir, list(manifest_map.values()))
-
-        if self.kodo_configured:
-            await asyncio.to_thread(self._upload_to_kodo_sync, target_path, norm_key)
-
-        stat = target_path.stat()
-        return KnowledgeDocDetail(
-            key=norm_key,
-            doc_id=parsed.doc_id,
-            title=parsed.title,
-            product=parsed.product,
-            source_url=parsed.source_url,
-            content=parsed.body,
-            size=stat.st_size,
-            updated_at=_iso_utc(stat.st_mtime),
-            etag=new_etag,
-        )
-
-    def _rewrite_snapshot_manifest(self, snapshot_dir: Path, docs: list[dict[str, Any]]) -> None:
-        root = self._ensure_root()
-        pointer = root / "current.json"
-        if not pointer.is_file():
+    def _update_manifest(self, key: str, data: bytes, body_hash: str) -> None:
+        snapshot, entries = self._read_snapshot_manifest()
+        if snapshot is None or key not in entries:
             return
-        try:
-            payload = json.loads(pointer.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                return
-            payload["documents"] = docs
-            encoded = json.dumps(payload, ensure_ascii=False, indent=2)
-            (snapshot_dir / "manifest.json").write_text(encoded, encoding="utf-8")
-            tmp_ptr = root / f".current-{uuid.uuid4().hex}.tmp"
-            tmp_ptr.write_text(encoded, encoding="utf-8")
-            tmp_ptr.replace(pointer)
-        except Exception as exc:
-            logger.warning("Failed updating current.json after save errorType=%s", type(exc).__name__)
+        entries[key].update(etag=compute_qiniu_etag(data), content_sha256=body_hash, file_sha256=sha256_hex(data))
+        pointer = self._safe_resolve_under_root("current.json")
+        manifest = self._safe_resolve_under_root(snapshot / "manifest.json")
+        for path in (manifest, pointer):
+            payload = _read_json(path) if path.is_file() else _read_json(pointer)
+            payload["documents"] = list(entries.values())
+            encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            with _stage(path, encoded) as staged:
+                staged.replace(path)
 
     def iter_indexable_documents(self, single_key: str = "") -> list[ParsedMarkdownDocument]:
-        """Load and validate indexable Chinese `ready` Markdown documents from local storage."""
-        if single_key and single_key.strip():
-            resolved_key, file_path, _ = self._resolve_existing_file(single_key)
-            raw = file_path.read_text(encoding="utf-8")
-            parsed = parse_markdown_document(raw, key=resolved_key, strict_hash=False)
-            return [parsed] if parsed is not None else []
-
-        catalog = self._discover_local_files()
-        docs: list[ParsedMarkdownDocument] = []
-        seen_doc_ids: set[str] = set()
-        for key, (file_path, _) in catalog.items():
+        if single_key.strip():
+            key, path = self._target(single_key)
+            files = {key: path}
+        else:
+            files = self._discover_local_files()
+        docs: dict[str, ParsedMarkdownDocument] = {}
+        for key, path in files.items():
             try:
-                raw = file_path.read_text(encoding="utf-8")
-                parsed = parse_markdown_document(raw, key=key, strict_hash=False)
-                if parsed is None or not parsed.body.strip():
-                    continue
-                if parsed.doc_id in seen_doc_ids:
-                    logger.warning("Duplicate doc_id=%s skipped key=%s", parsed.doc_id, key)
-                    continue
-                seen_doc_ids.add(parsed.doc_id)
-                docs.append(parsed)
-            except Exception as exc:
-                logger.warning("Skipping invalid markdown file key=%s errorType=%s", key, type(exc).__name__)
-        return docs
+                parsed = parse_markdown_document(path.read_text(encoding="utf-8"), key=key)
+            except (ValueError, OSError) as exc:
+                if single_key:
+                    raise
+                logger.warning("Invalid knowledge document", extra={"error_type": type(exc).__name__})
+                continue
+            if parsed is not None and parsed.ingest_status == "ready" and parsed.body.strip():
+                if parsed.doc_id in docs:
+                    logger.warning("Duplicate document ID skipped")
+                else:
+                    docs[parsed.doc_id] = parsed
+        return list(docs.values())
 
-    async def sync_from_kodo(self, single_key: str = "") -> int:
-        """Download new or updated Markdown files from Qiniu Kodo when Kodo credentials are enabled."""
-        if not self.kodo_configured:
-            return 0
-        return await asyncio.to_thread(self._sync_from_kodo_sync, single_key)
+    def _auth(self) -> qiniu.Auth:
+        return qiniu.Auth(self.config.qiniu_kodo_access_key, self.config.qiniu_kodo_secret_key)
 
     def _stat_kodo_etag_sync(self, key: str) -> str:
-        import qiniu
+        result, info = qiniu.BucketManager(self._auth()).stat(self.config.qiniu_kodo_bucket, key)
+        if info.status_code in (404, 612):
+            return ""
+        if info.status_code != 200 or not isinstance(result, dict) or not result.get("hash"):
+            raise RuntimeError("Unable to verify remote document version")
+        return result["hash"]
 
-        auth = qiniu.Auth(self.config.qiniu_kodo_access_key, self.config.qiniu_kodo_secret_key)
-        bucket_mgr = qiniu.BucketManager(auth)
-        ret, info = bucket_mgr.stat(self.config.qiniu_kodo_bucket, key)
-        if info.status_code == 200 and isinstance(ret, dict):
-            return str(ret.get("hash") or "")
-        return ""
+    def _check_remote(self, key: str, expected: str) -> None:
+        if self._stat_kodo_etag_sync(key) != expected:
+            raise KnowledgeETagMismatchError("Remote document version changed")
 
     def _upload_to_kodo_sync(self, local_file: Path, key: str) -> None:
-        import qiniu
+        policy = {"insertOnly": 1} if ".history/" in key else None
+        token = self._auth().upload_token(self.config.qiniu_kodo_bucket, key, 600, policy=policy)
+        result, info = qiniu.put_file(token, key, str(local_file), mime_type="text/markdown; charset=utf-8")
+        if info.status_code != 200 or not isinstance(result, dict):
+            raise RuntimeError("Kodo upload failed")
+        if result.get("hash") != compute_qiniu_etag(local_file.read_bytes()):
+            raise RuntimeError("Kodo upload checksum mismatch")
 
-        auth = qiniu.Auth(self.config.qiniu_kodo_access_key, self.config.qiniu_kodo_secret_key)
-        token = auth.upload_token(self.config.qiniu_kodo_bucket, key, 600)
-        ret, info = qiniu.put_file(token, key, str(local_file), mime_type="text/markdown; charset=utf-8")
-        if info.status_code != 200 or ret is None:
-            raise RuntimeError(f"Qiniu Kodo upload failed status={info.status_code}")
-        logger.info("Uploaded knowledge document to Qiniu Kodo key=%s", key)
+    def _remote_documents(self, single_key: str) -> dict[str, str]:
+        if single_key.strip():
+            key, _ = self._target(single_key)
+            etag = self._stat_kodo_etag_sync(key)
+            if not etag:
+                raise FileNotFoundError("Remote document not found")
+            return {key: etag}
 
-    def _sync_from_kodo_sync(self, single_key: str = "") -> int:
-        import qiniu
+        manager = qiniu.BucketManager(self._auth())
+        objects: dict[str, str] = {}
+        marker = None
+        while True:
+            page, eof, info = manager.list(
+                self.config.qiniu_kodo_bucket, prefix=self.object_prefix or None, marker=marker, limit=500,
+            )
+            if info.status_code != 200 or not isinstance(page, dict):
+                raise RuntimeError("Kodo listing failed")
+            items = page.get("items", [])
+            if not isinstance(items, list):
+                raise RuntimeError("Invalid Kodo listing")
+            for item in items:
+                if not isinstance(item, dict) or not isinstance(item.get("key"), str):
+                    raise RuntimeError("Invalid Kodo object")
+                key = item["key"]
+                if key.endswith(".md") and "/zh-CN/" in key and ".history/" not in key:
+                    if not isinstance(item.get("hash"), str) or not item["hash"]:
+                        raise RuntimeError("Missing remote document version")
+                    objects[_validate_relative_key(key)] = item["hash"]
+            if not eof and marker and marker == page.get("marker"):
+                raise RuntimeError("Repeated Kodo cursor")
+            marker = page.get("marker")
+            if eof or not marker:
+                return objects
 
-        if not self.config.qiniu_kodo_domain:
-            logger.warning("Qiniu Kodo domain not configured; skipping remote download sync")
-            return 0
+    def _cached_etag(self, key: str) -> str:
+        _, path = self._target(key)
+        return compute_qiniu_etag(path.read_bytes()) if path.is_file() else ""
 
-        auth = qiniu.Auth(self.config.qiniu_kodo_access_key, self.config.qiniu_kodo_secret_key)
-        bucket_mgr = qiniu.BucketManager(auth)
-        bucket = self.config.qiniu_kodo_bucket
+    def _install_download(self, key: str, data: bytes, before: str, expected: str) -> None:
+        if not expected or compute_qiniu_etag(data) != expected:
+            raise RuntimeError("Downloaded document checksum mismatch")
+        doc = parse_markdown_document(data.decode("utf-8"), key=key)
+        with self._writer:
+            if self._cached_etag(key) != before:
+                raise KnowledgeETagMismatchError("Document changed during synchronization")
+            _, target = self._target(key)
+            with _stage(target, data) as staged:
+                staged.replace(target)
+            self._update_manifest(key, data, doc.content_sha256 if doc else "")
+
+    async def sync_from_kodo(self, single_key: str = "") -> int:
         domain = self.config.qiniu_kodo_domain.rstrip("/")
-
-        objects: list[tuple[str, str, int]] = []
-        if single_key and single_key.strip():
-            norm_key = _validate_relative_key(single_key)
-            ret, info = bucket_mgr.stat(bucket, norm_key)
-            if info.status_code == 200 and ret:
-                objects.append((norm_key, str(ret.get("hash") or ""), int(ret.get("fsize") or 0)))
-        else:
-            marker: str | None = None
-            prefix = self.object_prefix or None
-            while True:
-                ret, eof, info = bucket_mgr.list(bucket, prefix=prefix, marker=marker, limit=500)
-                if info.status_code != 200 or not isinstance(ret, dict):
-                    logger.warning("Qiniu Kodo list failed status=%s", getattr(info, "status_code", -1))
-                    break
-                for item in ret.get("items") or []:
-                    k = str(item.get("key") or "")
-                    if k.endswith(".md") and "/zh-CN/" in k:
-                        objects.append((k, str(item.get("hash") or ""), int(item.get("fsize") or 0)))
-                marker = ret.get("marker")
-                if eof or not marker:
-                    break
-
+        if not self.kodo_configured or not domain:
+            return 0
+        if not domain.startswith("https://") and not (self.config.qiniu_kodo_allow_http and domain.startswith("http://")):
+            raise ValueError("Invalid Kodo download domain")
+        objects = await asyncio.to_thread(self._remote_documents, single_key)
+        auth = self._auth()
         downloaded = 0
-        with httpx.Client(timeout=30.0) as client:
-            for obj_key, remote_etag, remote_size in objects:
-                try:
-                    dest = self._safe_resolve_under_root(obj_key)
-                    if dest.is_file() and remote_size > 0 and dest.stat().st_size == remote_size:
-                        if not remote_etag or qiniu.etag(str(dest)) == remote_etag:
-                            continue
-                    encoded_key = "/".join(quote(seg, safe="") for seg in obj_key.split("/"))
-                    private_url = auth.private_download_url(f"{domain}/{encoded_key}", expires=180)
-                    resp = client.get(private_url)
-                    if resp.status_code != 200:
-                        logger.warning("Qiniu Kodo download failed key=%s status=%d", obj_key, resp.status_code)
-                        continue
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = dest.parent / f".kodo-{uuid.uuid4().hex}.part"
-                    tmp.write_bytes(resp.content)
-                    tmp.replace(dest)
-                    downloaded += 1
-                except Exception as exc:
-                    logger.warning("Qiniu Kodo sync item failed key=%s errorType=%s", obj_key, type(exc).__name__)
-        logger.info("Qiniu Kodo sync completed downloaded=%d totalCandidates=%d", downloaded, len(objects))
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for key, etag in objects.items():
+                before = await asyncio.to_thread(self._cached_etag, key)
+                if before == etag:
+                    continue
+                url = auth.private_download_url(f"{domain}/{quote(key, safe='/')}", expires=180)
+                response = await client.get(url)
+                response.raise_for_status()
+                await asyncio.to_thread(self._install_download, key, response.content, before, etag)
+                downloaded += 1
         return downloaded
