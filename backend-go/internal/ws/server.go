@@ -161,16 +161,20 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 票据由 TicketConsumer 原子核销，复核短令牌通过后才升级。
+	conn := newConnection(nil, consumed, s.cfg, s.registry, s.commands)
+	s.registry.Register(r.Context(), conn)
+
+	// 票据由 TicketConsumer 原子核销并预先完成在线路由登记，确保客户端收到 101 后立即可达；升级失败则立即回滚注销。
 	wsConn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		conn.Close()
 		logger.L().Info("ws upgrade failed", zap.Error(err))
 		return
 	}
-
-	conn := newConnection(wsConn, consumed, s.cfg, s.registry, s.commands)
-	s.registry.Register(r.Context(), conn)
-	// 处理 Upgrade 与 CloseAll 交错时刚完成登记的连接。
+	if !conn.attachSocket(wsConn) {
+		return
+	}
+	// 处理 Upgrade 与 CloseAll 交错时刚完成升级的连接。
 	s.lifecycleMu.Lock()
 	stopping := s.drained != nil
 	s.lifecycleMu.Unlock()

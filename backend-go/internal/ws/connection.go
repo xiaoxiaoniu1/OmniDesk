@@ -50,6 +50,7 @@ type Connection struct {
 	authRef         string
 	authExpiresAtMs int64
 
+	wsMu     sync.Mutex
 	ws       *websocket.Conn
 	cfg      *config.Config
 	registry *Registry
@@ -137,13 +138,30 @@ func (c *Connection) Close() {
 	}
 }
 
+func (c *Connection) attachSocket(wsConn *websocket.Conn) bool {
+	c.wsMu.Lock()
+	if c.closed.Load() {
+		c.wsMu.Unlock()
+		if wsConn != nil {
+			_ = wsConn.Close()
+		}
+		return false
+	}
+	c.ws = wsConn
+	c.wsMu.Unlock()
+	return true
+}
+
 func (c *Connection) closeLocalOnly() bool {
 	if !c.closed.CompareAndSwap(false, true) {
 		return false
 	}
 	c.cancel()
-	if c.ws != nil {
-		_ = c.ws.Close()
+	c.wsMu.Lock()
+	wsConn := c.ws
+	c.wsMu.Unlock()
+	if wsConn != nil {
+		_ = wsConn.Close()
 	}
 	return true
 }
