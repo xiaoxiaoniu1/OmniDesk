@@ -10,10 +10,13 @@ import (
 )
 
 var (
-	reLeadingFiller    = regexp.MustCompile(`^(你好|您好|我想问一下|想问一下|麻烦问一下|咨询一下|请问|我想问)`)
-	reTrailingParticle = regexp.MustCompile(`(呢|啊|呀|吧|哦|吗)$`)
-	reContextPrefix    = regexp.MustCompile(`^(那|那么|它|他|她|这个|那个|这些|那些|上述|刚才|前面|还有呢|然后呢|另外|顺便|如果不行|还是不行|没用|试了不行|第一步|第二步|第三步|上一步|下一步)`)
-	reContextToken     = regexp.MustCompile(`(这个|那个|它|刚才|上面|前面|上一步|这一步|那一步|还是不行|试了没用)`)
+	reLeadingFiller = regexp.MustCompile(`^(你好|您好|我想问一下|想问一下|麻烦问一下|咨询一下|请问|我想问)`)
+	normalPhrases   = strings.NewReplacer(
+		"飞书文档", "云文档", "打卡", "考勤", "审批单", "审批",
+		"视频会议", "视频会议", "视频会", "视频会议",
+	)
+	reContextPrefix = regexp.MustCompile(`^(那|那么|它|他|她|这个|那个|这些|那些|上述|刚才|前面|还有呢|然后呢|另外|顺便|如果不行|还是不行|没用|试了不行|第一步|第二步|第三步|上一步|下一步)`)
+	reContextToken  = regexp.MustCompile(`(这个|那个|它|刚才|上面|前面|上一步|这一步|那一步|还是不行|试了没用)`)
 )
 
 // Normalize 对 FAQ 提问执行确定性文本归一化（全半角统一、大小写折叠、标点与寒暄词剥离）。
@@ -22,37 +25,27 @@ func Normalize(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	// 1. 全角 ASCII 转半角并统一转小写，同时剔除所有空白、标点与符号字符
 	var b strings.Builder
 	b.Grow(len(trimmed))
 	for _, r := range trimmed {
-		if r == '\u3000' {
-			continue
-		}
 		if r >= 0xFF01 && r <= 0xFF5E {
 			r -= 0xFEE0
 		}
 		r = unicode.ToLower(r)
-		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) || isExtraPunct(r) {
-			continue
+		if !unicode.IsSpace(r) && !unicode.IsPunct(r) && !unicode.IsSymbol(r) {
+			b.WriteRune(r)
 		}
-		b.WriteRune(r)
 	}
+	// 每端最多剥离一次，保证归一化结果与已有精确索引和缓存键一致。
 	text := b.String()
-	if text == "" {
-		return ""
+	if span := reLeadingFiller.FindStringIndex(text); span != nil {
+		text = text[span[1]:]
 	}
-
-	// 2. 去除句首寒暄填充词与句尾语气助词
-	text = reLeadingFiller.ReplaceAllString(text, "")
-	text = reTrailingParticle.ReplaceAllString(text, "")
-
-	// 3. 执行确定性短语同义归一
-	text = strings.ReplaceAll(text, "飞书文档", "云文档")
-	text = strings.ReplaceAll(text, "打卡", "考勤")
-	text = strings.ReplaceAll(text, "审批单", "审批")
-	text = replaceVideoMeet(text)
-	if (strings.Contains(text, "会议") || strings.Contains(text, "文档")) && strings.Contains(text, "连接") {
+	if last, size := utf8.DecodeLastRuneInString(text); strings.ContainsRune("呢啊呀吧哦吗", last) {
+		text = text[:len(text)-size]
+	}
+	text = normalPhrases.Replace(text)
+	if strings.Contains(text, "会议") || strings.Contains(text, "文档") {
 		text = strings.ReplaceAll(text, "连接", "链接")
 	}
 	return text
@@ -115,47 +108,11 @@ func ImportedFAQID(source, sourceFAQID, product, questionNorm string) string {
 
 // VariantID 生成同义问确定性编号（对齐 FaqIds.variant）。
 func VariantID(faqID, questionNorm string) string {
-	return "v" + SHA256Hex(faqID+"|"+questionNorm)[:31]
+	return "v" + SHA256Hex(faqID + "|" + questionNorm)[:31]
 }
 
 // SHA256Hex 计算字符串的 64 位小写十六进制 SHA-256 摘要。
 func SHA256Hex(text string) string {
 	sum := sha256.Sum256([]byte(text))
 	return hex.EncodeToString(sum[:])
-}
-
-func replaceVideoMeet(text string) string {
-	const target = "视频会"
-	if !strings.Contains(text, target) {
-		return text
-	}
-	var out strings.Builder
-	out.Grow(len(text) + 6)
-	rest := text
-	for {
-		idx := strings.Index(rest, target)
-		if idx < 0 {
-			out.WriteString(rest)
-			break
-		}
-		out.WriteString(rest[:idx])
-		out.WriteString(target)
-		after := rest[idx+len(target):]
-		r, _ := utf8.DecodeRuneInString(after)
-		if r != '议' {
-			out.WriteRune('议')
-		}
-		rest = after
-	}
-	return out.String()
-}
-
-func isExtraPunct(r rune) bool {
-	switch r {
-	case '，', '。', '！', '？', '、', '；', '：', '“', '”', '‘', '’',
-		'（', '）', '【', '】', '《', '》', '〈', '〉', '…', '—', '·', '~', '`':
-		return true
-	default:
-		return false
-	}
 }

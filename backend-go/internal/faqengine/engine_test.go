@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -191,5 +192,143 @@ func TestConcurrentAtomicSnapshotHotSwapRace(t *testing.T) {
 
 	if eng.Current().Version() != 13 || eng.Current().Size() != 2 {
 		t.Fatalf("unexpected final snapshot version=%d docs=%d", eng.Current().Version(), eng.Current().Size())
+	}
+}
+
+func TestSnapshotOwnsMutableData(t *testing.T) {
+	doc := faqengine.DocItem{
+		FAQID: "a", Product: "文档", Question: "云文档共享权限",
+		Variants: []faqengine.VariantDoc{{Question: "共享文档"}},
+	}
+	vectors := map[string][]float32{doc.Question: {1, 0}}
+	s, err := faqengine.BuildSnapshot(1, []faqengine.DocItem{doc}, vectors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	doc.Variants[0].Question = "input changed"
+	vectors[doc.Question][0] = 0
+	hits := s.SearchSemantic([]float32{1, 0}, "", 1)
+	if len(hits) != 1 || hits[0].Score != 1 {
+		t.Error("snapshot retained caller-owned vector")
+	}
+	readers := []func() faqengine.DocItem{
+		func() faqengine.DocItem { item, _ := s.FindByID("a"); return item },
+		func() faqengine.DocItem { item, _ := s.Exact("共享文档", "", 1); return item },
+		func() faqengine.DocItem { return s.Search("云文档共享权限", "", 1)[0].Item },
+		func() faqengine.DocItem { return s.SearchSemantic([]float32{1, 0}, "", 1)[0].Item },
+		func() faqengine.DocItem { return s.Suggestions("", "", 1, 0)[0] },
+		func() faqengine.DocItem { return s.SearchSuggestions("云文档", "", 1)[0] },
+	}
+	for i, read := range readers {
+		item := read()
+		if len(item.Variants) != 1 || item.Variants[0].Question != "共享文档" {
+			t.Fatalf("reader %d returned mutated variants: %+v", i, item.Variants)
+		}
+		item.Variants[0].Question = "output changed"
+	}
+	if item, _ := s.FindByID("a"); item.Variants[0].Question != "共享文档" {
+		t.Fatal("search suggestions alias the snapshot")
+	}
+}
+
+func TestCanceledBuildKeepsPublishedVersion(t *testing.T) {
+	e := faqengine.NewEngine("", time.Hour)
+	defer e.Close()
+	first, err := e.BuildAndSwap(context.Background(), 1, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := e.BuildAndSwap(ctx, 2, nil, false); err == nil || e.Current() != first || e.PendingRetiredCount() != 0 {
+		t.Fatalf("canceled build changed active version: err=%v version=%d", err, e.Version())
+	}
+}
+
+func TestNormalizePreservesCacheKeys(t *testing.T) {
+	for raw, want := range map[string]string{
+		"  您好，ＡＢＣ　１２３！打卡呢？": "abc123考勤",
+		"我想问一下飞书文档，连接在哪里？":  "云文档链接在哪里",
+		"请问视频会与视频会议连接":      "视频会议与视频会议链接",
+		"审批单怎么连接":           "审批怎么连接",
+		"您好请问怎么打卡吗呢":        "请问怎么考勤吗",
+		"～！ 📄【、】·—":         "",
+	} {
+		if got := faqengine.Normalize(raw); got != want {
+			t.Errorf("Normalize(%q)=%q want %q", raw, got, want)
+		}
+	}
+}
+
+func TestConcurrentCloseDrainsRetirements(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Microsecond, time.Hour} {
+		e := faqengine.NewEngine("", delay)
+		var all []*faqengine.Snapshot
+		for v := int64(1); v < 5; v++ {
+			s, err := e.BuildAndSwap(context.Background(), v, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, s)
+		}
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = e.BuildAndSwap(context.Background(), 5, nil, false)
+			}()
+			go func() {
+				defer wg.Done()
+				_ = e.Close()
+			}()
+		}
+		wg.Wait()
+		if e.Current() != nil || e.PendingRetiredCount() != 0 {
+			t.Fatalf("active or retired snapshot after close, delay=%v", delay)
+		}
+		for _, s := range all {
+			if !s.IsClosed() {
+				t.Fatalf("snapshot v%d leaked", s.Version())
+			}
+		}
+		if _, err := e.BuildAndSwap(context.Background(), 6, nil, false); err == nil {
+			t.Fatal("closed engine accepted build")
+		}
+	}
+}
+
+func TestBM25FieldWeightsAndExactAmbiguity(t *testing.T) {
+	doc := faqengine.DocItem{
+		FAQID: "a", Product: "one", Question: "invoice", Keywords: "invoice",
+		Variants: []faqengine.VariantDoc{{Question: "invoice"}},
+	}
+	s, err := faqengine.BuildSnapshot(1, []faqengine.DocItem{doc}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if item, ok := s.Exact("invoice", "", 1); !ok || item.FAQID != doc.FAQID {
+		t.Fatal("same FAQ's own variant treated as ambiguous")
+	}
+	// 各字段 N=df=1，字段长度等于均值，查询同一词两次。
+	want := 2 * (3.0 + 2.0 + 1.5) * math.Log(1.0+0.5/1.5) / (1 + 1.2)
+	hits := s.Search("invoice invoice", "one", 2)
+	if len(hits) != 1 || math.Abs(hits[0].Score-want) > 1e-12 || hits[0].Coverage != 1 || hits[0].Top2Score != 0 {
+		t.Fatalf("score want %.15f, hits=%+v", want, hits)
+	}
+	second := doc
+	second.FAQID, second.Product = "b", "two"
+	multi, err := faqengine.BuildSnapshot(2, []faqengine.DocItem{doc, second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer multi.Close()
+	if _, ok := multi.Exact("invoice", "", 1); ok {
+		t.Fatal("exact match ambiguous across products")
+	}
+	if item, ok := multi.Exact("invoice", "two", 1); !ok || item.FAQID != "b" {
+		t.Fatal("failed to disambiguate by product")
 	}
 }

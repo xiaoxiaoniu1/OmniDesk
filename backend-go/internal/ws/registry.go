@@ -1,8 +1,8 @@
 package ws
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"hash/fnv"
 	"strings"
 	"sync"
@@ -13,397 +13,217 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 )
 
-const (
-	numRegistryShards = 32
-	routeSessionPref  = "im:route:session:"
-	routeActorPref    = "im:route:actor:"
-	gatewayNodeID     = "go-gateway"
-)
+const numRegistryShards = 32
 
-type routeRecord struct {
-	ActorType  string `json:"actor_type"`
-	ActorID    string `json:"actor_id"`
-	GatewayID  string `json:"gateway_id"`
-	LeaseToken string `json:"lease_token"`
-}
+type sessions map[string]*Connection
 
+// 同一身份的所有标签页落在同一分片，登记、替换和注销只需修改一份索引。
 type connShard struct {
-	mu    sync.RWMutex
-	conns map[string]*Connection
+	mu        sync.RWMutex
+	customers map[string]sessions
+	staff     map[string]sessions
 }
 
-// Registry 管理本机分片 WebSocket 连接池与 Redis 在线路由租约（im:route:...），实现 port.RealtimePort。
+func (s *connShard) actors(role string) map[string]sessions {
+	if role == port.ActorStaff {
+		return s.staff
+	}
+	return s.customers
+}
+
+// Registry 管理本机分片 WebSocket 连接池与 Redis 在线路由租约。
 type Registry struct {
 	cfg      *config.Config
 	rdb      *redis.Client
 	verifier port.AuthVerifier
-
-	shards [numRegistryShards]connShard
-
-	actorMu      sync.RWMutex
-	byActor      map[string]map[string]*Connection // "CUSTOMER:<id>" / "STAFF:<id>" -> sessionID -> *Connection
-	staffByActor map[string]map[string]*Connection // staffID -> sessionID -> *Connection
-
-	authCacheMu sync.RWMutex
-	authUntilMs map[string]int64
+	shards   [numRegistryShards]connShard
 }
 
 var _ port.RealtimePort = (*Registry)(nil)
 
-// NewRegistry 创建并发分片 WebSocket 连接注册表与在线路由管理器。
 func NewRegistry(cfg *config.Config, rdb *redis.Client, verifier port.AuthVerifier) *Registry {
-	r := &Registry{
-		cfg:          cfg,
-		rdb:          rdb,
-		verifier:     verifier,
-		byActor:      make(map[string]map[string]*Connection),
-		staffByActor: make(map[string]map[string]*Connection),
-		authUntilMs:  make(map[string]int64),
-	}
-	for i := 0; i < numRegistryShards; i++ {
-		r.shards[i].conns = make(map[string]*Connection)
+	r := &Registry{cfg: cfg, rdb: rdb, verifier: verifier}
+	for i := range r.shards {
+		r.shards[i].customers = make(map[string]sessions)
+		r.shards[i].staff = make(map[string]sessions)
 	}
 	return r
 }
 
-func shardIndex(sessionID string) uint32 {
+func (r *Registry) shard(id string) *connShard {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(sessionID))
-	return h.Sum32() % numRegistryShards
+	_, _ = h.Write([]byte(id))
+	return &r.shards[h.Sum32()%numRegistryShards]
 }
 
-func actorKey(actorType, actorID string) string {
-	return actorType + ":" + actorID
-}
-
-func (r *Registry) routeTTL() time.Duration {
-	sec := 90
-	if r.cfg != nil && r.cfg.IM.SessionTTLSeconds > 0 {
-		sec = r.cfg.IM.SessionTTLSeconds
-	}
-	return time.Duration(sec) * time.Second
-}
-
-func (r *Registry) authCacheTTLMs() int64 {
-	sec := 5
-	if r.cfg != nil && r.cfg.IM.AuthCacheSeconds > 0 {
-		sec = r.cfg.IM.AuthCacheSeconds
-	}
-	return int64(sec) * 1000
-}
-
-// Register 登记已升级的新连接并写入 Redis 在线路由租约。
+// Register 仅在修改本机索引时持有分片锁。路由 I/O 按连接串行。
 func (r *Registry) Register(ctx context.Context, conn *Connection) {
-	if conn == nil {
+	if conn == nil || (conn.actorType != port.ActorStaff && conn.actorType != port.ActorCustomer) {
 		return
 	}
-	idx := shardIndex(conn.SessionID())
-	r.shards[idx].mu.Lock()
-	r.shards[idx].conns[conn.SessionID()] = conn
-	r.shards[idx].mu.Unlock()
-
-	key := actorKey(conn.ActorType(), conn.ActorID())
-	r.actorMu.Lock()
-	if r.byActor[key] == nil {
-		r.byActor[key] = make(map[string]*Connection)
+	conn.routeMu.Lock()
+	defer conn.routeMu.Unlock()
+	if conn.closed.Load() {
+		return
 	}
-	r.byActor[key][conn.SessionID()] = conn
-	if conn.ActorType() == port.ActorStaff {
-		if r.staffByActor[conn.ActorID()] == nil {
-			r.staffByActor[conn.ActorID()] = make(map[string]*Connection)
-		}
-		r.staffByActor[conn.ActorID()][conn.SessionID()] = conn
+	conn.unregistered = false
+	shard := r.shard(conn.actorID)
+	shard.mu.Lock()
+	actors := shard.actors(conn.actorType)
+	set := actors[conn.actorID]
+	if set == nil {
+		set = make(sessions)
+		actors[conn.actorID] = set
 	}
-	r.actorMu.Unlock()
-
-	r.SaveRoute(ctx, conn)
+	set[conn.sessionID] = conn
+	shard.mu.Unlock()
+	r.writeRoute(ctx, conn, false)
 }
 
-// Unregister 从本机连接池移除连接并按 lease_token 清理 Redis 在线路由。
 func (r *Registry) Unregister(ctx context.Context, conn *Connection) {
 	if conn == nil {
 		return
 	}
-	idx := shardIndex(conn.SessionID())
-	r.shards[idx].mu.Lock()
-	if cur, ok := r.shards[idx].conns[conn.SessionID()]; ok && cur == conn {
-		delete(r.shards[idx].conns, conn.SessionID())
-	}
-	r.shards[idx].mu.Unlock()
-
-	key := actorKey(conn.ActorType(), conn.ActorID())
-	r.actorMu.Lock()
-	if set := r.byActor[key]; set != nil {
-		if cur, ok := set[conn.SessionID()]; ok && cur == conn {
-			delete(set, conn.SessionID())
-		}
+	conn.routeMu.Lock()
+	defer conn.routeMu.Unlock()
+	conn.unregistered = true
+	shard := r.shard(conn.actorID)
+	shard.mu.Lock()
+	actors := shard.actors(conn.actorType)
+	set := actors[conn.actorID]
+	if set[conn.sessionID] == conn {
+		delete(set, conn.sessionID)
 		if len(set) == 0 {
-			delete(r.byActor, key)
+			delete(actors, conn.actorID)
 		}
 	}
-	if conn.ActorType() == port.ActorStaff {
-		if set := r.staffByActor[conn.ActorID()]; set != nil {
-			if cur, ok := set[conn.SessionID()]; ok && cur == conn {
-				delete(set, conn.SessionID())
-			}
-			if len(set) == 0 {
-				delete(r.staffByActor, conn.ActorID())
-			}
-		}
-	}
-	r.actorMu.Unlock()
-
-	r.authCacheMu.Lock()
-	delete(r.authUntilMs, conn.SessionID())
-	r.authCacheMu.Unlock()
-
-	r.DeleteRoute(ctx, conn)
+	shard.mu.Unlock()
+	conn.authUntilMs.Store(0)
+	r.deleteRoute(ctx, conn)
 }
 
-// SaveRoute 写入 Redis 在线路由租约（im:route:session:<sid> 与 im:route:actor:<type>:<id>）。
-func (r *Registry) SaveRoute(ctx context.Context, conn *Connection) {
-	if r.rdb == nil || conn == nil {
-		return
-	}
-	ttl := r.routeTTL()
-	rec := routeRecord{
-		ActorType:  conn.ActorType(),
-		ActorID:    conn.ActorID(),
-		GatewayID:  gatewayNodeID,
-		LeaseToken: conn.LeaseToken(),
-	}
-	raw, _ := json.Marshal(rec)
-	sessKey := routeSessionPref + conn.SessionID()
-	actKey := routeActorPref + conn.ActorType() + ":" + conn.ActorID()
-
-	pipe := r.rdb.Pipeline()
-	pipe.Set(ctx, sessKey, string(raw), ttl)
-	pipe.SAdd(ctx, actKey, conn.SessionID())
-	pipe.Expire(ctx, actKey, ttl)
-	_, _ = pipe.Exec(ctx)
-}
-
-// RefreshRoute 续期 Redis 在线路由租约；若键已过期则补登记，若 lease_token 不一致则跳过。
-func (r *Registry) RefreshRoute(ctx context.Context, conn *Connection) {
-	if r.rdb == nil || conn == nil {
-		return
-	}
-	sessKey := routeSessionPref + conn.SessionID()
-	raw, err := r.rdb.Get(ctx, sessKey).Result()
-	if err == redis.Nil || raw == "" {
-		r.SaveRoute(ctx, conn)
-		return
-	}
-	if err != nil {
-		return
-	}
-	var rec routeRecord
-	if json.Unmarshal([]byte(raw), &rec) != nil || rec.LeaseToken != conn.LeaseToken() {
-		return
-	}
-	ttl := r.routeTTL()
-	actKey := routeActorPref + conn.ActorType() + ":" + conn.ActorID()
-	pipe := r.rdb.Pipeline()
-	pipe.Expire(ctx, sessKey, ttl)
-	pipe.Expire(ctx, actKey, ttl)
-	_, _ = pipe.Exec(ctx)
-}
-
-// DeleteRoute 按 lease_token 安全移除断开连接的在线路由。
-func (r *Registry) DeleteRoute(ctx context.Context, conn *Connection) {
-	if r.rdb == nil || conn == nil {
-		return
-	}
-	sessKey := routeSessionPref + conn.SessionID()
-	raw, err := r.rdb.Get(ctx, sessKey).Result()
-	if err == nil && raw != "" {
-		var rec routeRecord
-		if json.Unmarshal([]byte(raw), &rec) == nil && rec.LeaseToken == conn.LeaseToken() {
-			_ = r.rdb.Del(ctx, sessKey).Err()
-		}
-	}
-	actKey := routeActorPref + conn.ActorType() + ":" + conn.ActorID()
-	_ = r.rdb.SRem(ctx, actKey, conn.SessionID()).Err()
-}
-
-// IsAuthenticated 复核连接关联的访问令牌仍然有效，带秒级本地缓存降低广播扇出开销。
+// IsAuthenticated 将缓存绑定到连接实例，避免同一 session 被替换时继承旧凭据。
 func (r *Registry) IsAuthenticated(ctx context.Context, conn *Connection) bool {
-	if conn == nil {
+	if conn == nil || conn.closed.Load() {
 		return false
 	}
-	nowMs := time.Now().UnixMilli()
-	if conn.AuthExpiresAtMs() <= nowMs {
-		r.evictAuthCache(conn.SessionID())
+	now := time.Now().UnixMilli()
+	if now >= conn.authExpiresAtMs {
 		return false
 	}
-	if r.verifier == nil {
+	if r.verifier == nil || now < conn.authUntilMs.Load() {
 		return true
 	}
-
-	r.authCacheMu.RLock()
-	until, ok := r.authUntilMs[conn.SessionID()]
-	r.authCacheMu.RUnlock()
-	if ok && until > nowMs {
-		return true
-	}
-
-	valid := r.verifyNow(ctx, conn)
-	if valid {
-		ttlMs := r.authCacheTTLMs()
-		if ttlMs > 0 {
-			r.authCacheMu.Lock()
-			r.authUntilMs[conn.SessionID()] = nowMs + ttlMs
-			r.authCacheMu.Unlock()
-		}
-	} else {
-		r.evictAuthCache(conn.SessionID())
-	}
-	return valid
-}
-
-func (r *Registry) evictAuthCache(sessionID string) {
-	r.authCacheMu.Lock()
-	delete(r.authUntilMs, sessionID)
-	r.authCacheMu.Unlock()
-}
-
-func (r *Registry) verifyNow(ctx context.Context, conn *Connection) bool {
-	switch conn.ActorType() {
-	case port.ActorCustomer:
-		ident, err := r.verifier.VerifyCustomerAccessToken(ctx, conn.AuthRef())
-		return err == nil && ident != nil && ident.UserID == conn.ActorID()
-	case port.ActorStaff:
-		ident, err := r.verifier.VerifyAdminAccessToken(ctx, conn.AuthRef())
-		return err == nil && ident != nil && ident.UserID == conn.ActorID()
-	default:
+	if !verifyIdentity(ctx, r.verifier, conn.actorType, conn.actorID, conn.authRef) {
 		return false
 	}
+	ttl := 5
+	if r.cfg != nil && r.cfg.IM.AuthCacheSeconds > 0 {
+		ttl = r.cfg.IM.AuthCacheSeconds
+	}
+	conn.authUntilMs.Store(min(conn.authExpiresAtMs, now+int64(ttl)*1000))
+	return !conn.closed.Load() && time.Now().UnixMilli() < conn.authExpiresAtMs
 }
 
-// DeliverToAudience 按受众范围（CUSTOMER / ASSIGNED / CUSTOMER_ASSIGNED / CUSTOMER_ALL_STAFF）扇出帧，支持多标签页与 SkipSessionID。
+func (r *Registry) appendActor(dst []*Connection, role, id string) []*Connection {
+	if id == "" {
+		return dst
+	}
+	shard := r.shard(id)
+	shard.mu.RLock()
+	for _, c := range shard.actors(role)[id] {
+		dst = append(dst, c)
+	}
+	shard.mu.RUnlock()
+	return dst
+}
+
+// DeliverToAudience 在锁内只取连接指针，鉴权与入队均在锁外完成。
 func (r *Registry) DeliverToAudience(ctx context.Context, delivery port.AudienceDelivery) error {
-	targets := make(map[string]*Connection)
-
-	r.actorMu.RLock()
-	if includesCustomer(delivery.Audience) && delivery.CustomerID != "" {
-		for sid, c := range r.byActor[actorKey(port.ActorCustomer, delivery.CustomerID)] {
-			targets[sid] = c
-		}
+	var targets []*Connection
+	switch delivery.Audience {
+	case AudienceCustomer, AudienceCustomerAssigned, AudienceCustomerAllStaff:
+		targets = r.appendActor(targets, port.ActorCustomer, delivery.CustomerID)
 	}
-	if includesAssigned(delivery.Audience) && delivery.AssignedStaffID != "" {
-		for sid, c := range r.byActor[actorKey(port.ActorStaff, delivery.AssignedStaffID)] {
-			targets[sid] = c
-		}
-	}
-	if delivery.Audience == AudienceCustomerAllStaff {
-		for _, set := range r.staffByActor {
-			for sid, c := range set {
-				targets[sid] = c
+	switch delivery.Audience {
+	case AudienceAssigned, AudienceCustomerAssigned:
+		targets = r.appendActor(targets, port.ActorStaff, delivery.AssignedStaffID)
+	case AudienceCustomerAllStaff:
+		for i := range r.shards {
+			shard := &r.shards[i]
+			shard.mu.RLock()
+			for _, set := range shard.staff {
+				for _, c := range set {
+					targets = append(targets, c)
+				}
 			}
+			shard.mu.RUnlock()
 		}
 	}
-	r.actorMu.RUnlock()
-
-	if delivery.SkipSessionID != "" {
-		delete(targets, delivery.SkipSessionID)
-	}
-
-	for _, conn := range targets {
-		if !r.IsAuthenticated(ctx, conn) {
-			conn.Close()
-			continue
-		}
-		conn.Offer(delivery.ConversationID, delivery.FrameJSON)
-	}
-	return nil
+	return r.deliver(ctx, targets, delivery.ConversationID, delivery.SkipSessionID, delivery.FrameJSON)
 }
 
-// PushToCustomer 向指定客户的所有活跃标签页直接推送实时帧（如 ai.message.delta）。
 func (r *Registry) PushToCustomer(ctx context.Context, customerID string, frameJSON []byte) error {
-	if customerID == "" || len(frameJSON) == 0 {
+	targets := r.appendActor(nil, port.ActorCustomer, customerID)
+	return r.deliver(ctx, targets, "", "", frameJSON)
+}
+
+func (r *Registry) deliver(ctx context.Context, targets []*Connection, convID, skip string, frame []byte) error {
+	if len(targets) == 0 || len(frame) == 0 {
 		return nil
 	}
-	var targets []*Connection
-	r.actorMu.RLock()
-	for _, c := range r.byActor[actorKey(port.ActorCustomer, customerID)] {
-		targets = append(targets, c)
-	}
-	r.actorMu.RUnlock()
-
+	// 所有异步写泵共享同一份只读帧，调用方返回后可以复用原缓冲。
+	owned := bytes.Clone(frame)
 	for _, conn := range targets {
+		if conn.sessionID == skip {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !r.IsAuthenticated(ctx, conn) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			conn.Close()
 			continue
 		}
-		conn.Offer("", frameJSON)
+		conn.offer(convID, owned)
 	}
 	return nil
 }
 
-// IsStaffOnline 检查指定坐席是否有活跃本机连接或未过期的 Redis 在线路由租约。
 func (r *Registry) IsStaffOnline(ctx context.Context, staffID string) bool {
 	if staffID == "" {
 		return false
 	}
-	r.actorMu.RLock()
-	localCount := len(r.staffByActor[staffID])
-	r.actorMu.RUnlock()
-	if localCount > 0 {
-		return true
-	}
-	if r.rdb == nil {
-		return false
-	}
-	actKey := routeActorPref + port.ActorStaff + ":" + staffID
-	sids, err := r.rdb.SMembers(ctx, actKey).Result()
-	if err != nil || len(sids) == 0 {
-		return false
-	}
-	for _, sid := range sids {
-		raw, err := r.rdb.Get(ctx, routeSessionPref+sid).Result()
-		if err == nil && raw != "" {
-			var rec routeRecord
-			if json.Unmarshal([]byte(raw), &rec) == nil && rec.ActorType == port.ActorStaff && rec.ActorID == staffID {
-				return true
-			}
-		}
-		_ = r.rdb.SRem(ctx, actKey, sid).Err()
-	}
-	return false
+	shard := r.shard(staffID)
+	shard.mu.RLock()
+	local := len(shard.staff[staffID]) != 0
+	shard.mu.RUnlock()
+	return local || (r.rdb != nil && r.hasStaffRoute(ctx, staffID))
 }
 
-// OnlineStaffIDs 返回当前所有在线坐席 ID 集合。
 func (r *Registry) OnlineStaffIDs(ctx context.Context) []string {
 	seen := make(map[string]struct{})
-	r.actorMu.RLock()
-	for staffID, set := range r.staffByActor {
-		if len(set) > 0 {
-			seen[staffID] = struct{}{}
+	for i := range r.shards {
+		shard := &r.shards[i]
+		shard.mu.RLock()
+		for id := range shard.staff {
+			seen[id] = struct{}{}
 		}
+		shard.mu.RUnlock()
 	}
-	r.actorMu.RUnlock()
-
 	if r.rdb != nil {
-		prefix := routeActorPref + port.ActorStaff + ":"
-		var cursor uint64
-		for {
-			keys, next, err := r.rdb.Scan(ctx, cursor, prefix+"*", 100).Result()
-			if err != nil {
-				break
-			}
-			for _, k := range keys {
-				staffID := strings.TrimPrefix(k, prefix)
-				if _, exists := seen[staffID]; !exists && r.IsStaffOnline(ctx, staffID) {
-					seen[staffID] = struct{}{}
-				}
-			}
-			cursor = next
-			if cursor == 0 {
-				break
+		const prefix = routeActorPref + port.ActorStaff + ":"
+		iter := r.rdb.Scan(ctx, 0, prefix+"*", 100).Iterator()
+		for iter.Next(ctx) {
+			id := strings.TrimPrefix(iter.Val(), prefix)
+			if _, ok := seen[id]; !ok && r.IsStaffOnline(ctx, id) {
+				seen[id] = struct{}{}
 			}
 		}
 	}
-
 	out := make([]string, 0, len(seen))
 	for id := range seen {
 		out = append(out, id)
@@ -411,35 +231,20 @@ func (r *Registry) OnlineStaffIDs(ctx context.Context) []string {
 	return out
 }
 
-// CloseAll 优雅关闭全部当前连接（仅关闭套接字与本地索引，不逐条打 Redis 以加速进程退出）。
+// CloseAll 摘除当前索引后在锁外关连接，进程退出时 Redis 路由由 TTL 回收。
 func (r *Registry) CloseAll() {
-	var all []*Connection
-	for i := 0; i < numRegistryShards; i++ {
-		r.shards[i].mu.Lock()
-		for _, c := range r.shards[i].conns {
-			all = append(all, c)
+	for i := range r.shards {
+		shard := &r.shards[i]
+		shard.mu.Lock()
+		customers, staff := shard.customers, shard.staff
+		shard.customers, shard.staff = make(map[string]sessions), make(map[string]sessions)
+		shard.mu.Unlock()
+		for _, actors := range []map[string]sessions{customers, staff} {
+			for _, set := range actors {
+				for _, c := range set {
+					c.closeLocalOnly()
+				}
+			}
 		}
-		r.shards[i].conns = make(map[string]*Connection)
-		r.shards[i].mu.Unlock()
 	}
-	r.actorMu.Lock()
-	r.byActor = make(map[string]map[string]*Connection)
-	r.staffByActor = make(map[string]map[string]*Connection)
-	r.actorMu.Unlock()
-
-	for _, c := range all {
-		c.closeLocalOnly()
-	}
-}
-
-func includesCustomer(audience string) bool {
-	return audience == AudienceCustomer ||
-		audience == AudienceCustomerAssigned ||
-		audience == AudienceCustomerAllStaff
-}
-
-func includesAssigned(audience string) bool {
-	return audience == AudienceAssigned ||
-		audience == AudienceCustomerAssigned ||
-		audience == AudienceCustomerAllStaff
 }

@@ -3,6 +3,7 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/ids"
@@ -188,7 +189,7 @@ func Envelope(eventType, requestID, conversationID string, payload map[string]an
 	}
 }
 
-// MarshalJSON 将 EventEnvelope 编码为 JSON 字节切片。
+// Marshal 将 EventEnvelope 编码为 JSON 字节切片。
 func (e EventEnvelope) Marshal() []byte {
 	b, _ := json.Marshal(e)
 	return b
@@ -222,57 +223,54 @@ func BuildMessageCreated(msg MessageWire) EventEnvelope {
 		"attachments":  attachments,
 		"server_time":  msg.ServerTime,
 	}
-	if msg.ClientMsgID != nil && *msg.ClientMsgID != "" {
-		payload["client_msg_id"] = *msg.ClientMsgID
+	putOptional := func(key string, value *string) {
+		if value != nil && *value != "" {
+			payload[key] = *value
+		}
 	}
-	if msg.SourceGenerationID != nil && *msg.SourceGenerationID != "" {
-		payload["source_generation_id"] = *msg.SourceGenerationID
-	}
-	if msg.URL != nil && *msg.URL != "" {
-		payload["url"] = *msg.URL
-	}
-	if msg.AIReplyStatus != nil && *msg.AIReplyStatus != "" {
-		payload["ai_reply_status"] = *msg.AIReplyStatus
-	}
-	if msg.Feedback != nil && *msg.Feedback != "" {
-		payload["feedback"] = *msg.Feedback
-	}
+	putOptional("client_msg_id", msg.ClientMsgID)
+	putOptional("source_generation_id", msg.SourceGenerationID)
+	putOptional("url", msg.URL)
+	putOptional("ai_reply_status", msg.AIReplyStatus)
+	putOptional("feedback", msg.Feedback)
 	if msg.Detail != nil && strings.TrimSpace(*msg.Detail) != "" {
 		payload["detail"] = *msg.Detail
 	}
-	if msg.FAQID != nil && *msg.FAQID != "" {
-		payload["faq_id"] = *msg.FAQID
-	}
+	putOptional("faq_id", msg.FAQID)
 	if len(msg.Sources) > 0 {
 		payload["sources"] = msg.Sources
 	}
 	if msg.Card != nil {
-		cardItems := msg.Card.Items
-		if cardItems == nil {
-			cardItems = []CardItemWire{}
-		}
-		cardMap := map[string]any{
-			"type":  msg.Card.Type,
-			"items": cardItems,
-		}
-		if strings.TrimSpace(msg.Card.Title) != "" {
-			cardMap["title"] = msg.Card.Title
-		}
-		if strings.TrimSpace(msg.Card.Description) != "" {
-			cardMap["description"] = msg.Card.Description
-		}
-		if strings.TrimSpace(msg.Card.ActionText) != "" {
-			cardMap["action_text"] = msg.Card.ActionText
-		}
-		if len(msg.Card.WorkOrders) > 0 {
-			cardMap["work_orders"] = msg.Card.WorkOrders
-		}
-		payload["card"] = cardMap
+		payload["card"] = cardPayload(msg.Card)
 	}
 	if msg.SessionID != "" {
 		payload["session_id"] = msg.SessionID
 	}
 	return Envelope(EventMessageCreated, "", msg.ConversationID, payload)
+}
+
+func cardPayload(card *CardWire) map[string]any {
+	cardItems := card.Items
+	if cardItems == nil {
+		cardItems = []CardItemWire{}
+	}
+	cardMap := map[string]any{
+		"type":  card.Type,
+		"items": cardItems,
+	}
+	if strings.TrimSpace(card.Title) != "" {
+		cardMap["title"] = card.Title
+	}
+	if strings.TrimSpace(card.Description) != "" {
+		cardMap["description"] = card.Description
+	}
+	if strings.TrimSpace(card.ActionText) != "" {
+		cardMap["action_text"] = card.ActionText
+	}
+	if len(card.WorkOrders) > 0 {
+		cardMap["work_orders"] = card.WorkOrders
+	}
+	return cardMap
 }
 
 // BuildConversationUpdated 构造 conversation.updated 事件信封。
@@ -398,14 +396,19 @@ func ParseOutboxPayload(eventID, payloadJSON string) (*OutboxStoredPayload, stri
 	if err := json.Unmarshal([]byte(payloadJSON), &stored); err != nil {
 		return nil, "", nil, err
 	}
-	var env map[string]any
+	// 只改信封，保留载荷中的 int64 序号、工单 ID 及所有扩展字段。
+	var env map[string]json.RawMessage
 	if err := json.Unmarshal(stored.Event, &env); err != nil {
 		return nil, "", nil, err
 	}
-	if eventID != "" {
-		env["event_id"] = eventID
+	if env == nil {
+		return nil, "", nil, errors.New("missing outbox event")
 	}
-	convID, _ := env["conversation_id"].(string)
+	if eventID != "" {
+		env["event_id"], _ = json.Marshal(eventID)
+	}
+	var convID string
+	_ = json.Unmarshal(env["conversation_id"], &convID)
 	frame, err := json.Marshal(env)
 	if err != nil {
 		return nil, "", nil, err

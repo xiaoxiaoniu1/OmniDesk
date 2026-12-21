@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -26,6 +27,10 @@ type Server struct {
 	registry   *Registry
 	upgrader   websocket.Upgrader
 	httpServer *http.Server
+	// http.Server 不等待已升级的连接，单独跟踪处理协程直至两个泵都已退出。
+	lifecycleMu sync.Mutex
+	active      int
+	drained     chan struct{}
 }
 
 // NewServer 构造 IM WebSocket 网关实例。
@@ -36,6 +41,9 @@ func NewServer(
 	commands CommandHandler,
 	registry *Registry,
 ) *Server {
+	if registry == nil {
+		registry = NewRegistry(cfg, nil, verifier)
+	}
 	s := &Server{
 		cfg:      cfg,
 		verifier: verifier,
@@ -49,6 +57,15 @@ func NewServer(
 		CheckOrigin: func(r *http.Request) bool {
 			return s.originAllowed(r.Header.Get("Origin"))
 		},
+	}
+	wsPort := 8092
+	if cfg != nil && cfg.Server.WSPort > 0 {
+		wsPort = cfg.Server.WSPort
+	}
+	s.httpServer = &http.Server{
+		Addr:              fmt.Sprintf(":%d", wsPort),
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 	return s
 }
@@ -66,16 +83,7 @@ func (s *Server) Handler() http.Handler {
 
 // ListenAndServe 在配置的 WSPort（默认 8092）启动阻塞监听。
 func (s *Server) ListenAndServe() error {
-	wsPort := 8092
-	if s.cfg != nil && s.cfg.Server.WSPort > 0 {
-		wsPort = s.cfg.Server.WSPort
-	}
-	s.httpServer = &http.Server{
-		Addr:              fmt.Sprintf(":%d", wsPort),
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	logger.L().Info("starting IM WebSocket gateway", zap.Int("port", wsPort))
+	logger.L().Info("starting IM WebSocket gateway", zap.String("addr", s.httpServer.Addr))
 	err := s.httpServer.ListenAndServe()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -85,17 +93,53 @@ func (s *Server) ListenAndServe() error {
 
 // Shutdown 优雅关闭全部在线连接与底层 HTTP 监听。
 func (s *Server) Shutdown(ctx context.Context) error {
-	if s.registry != nil {
-		s.registry.CloseAll()
+	s.lifecycleMu.Lock()
+	if s.drained == nil {
+		s.drained = make(chan struct{})
+		if s.active == 0 {
+			close(s.drained)
+		}
 	}
-	if s.httpServer != nil {
-		return s.httpServer.Shutdown(ctx)
+	drained := s.drained
+	s.lifecycleMu.Unlock()
+
+	s.registry.CloseAll()
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		return err
 	}
-	return nil
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) beginHandler() bool {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.drained != nil {
+		return false
+	}
+	s.active++
+	return true
+}
+
+func (s *Server) endHandler() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	s.active--
+	if s.drained != nil && s.active == 0 {
+		close(s.drained)
+	}
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	// 1. 升级前严格校验请求方法、跨域来源与一次性票据；任何失败直接回 HTTP 状态码，绝不先升级再踢人
+	if !s.beginHandler() {
+		writeJSONError(w, http.StatusServiceUnavailable, errcode.CodeUnError, "服务未就绪")
+		return
+	}
+	defer s.endHandler()
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusBadRequest, errcode.CodeIllegalParameter, "请求不正确")
 		return
@@ -112,18 +156,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	consumed, err := s.tickets.ConsumeTicket(r.Context(), ticket)
-	if err != nil || consumed == nil {
+	if err != nil || consumed == nil || !s.verifyConsumedTicket(r.Context(), consumed) {
 		writeJSONError(w, http.StatusUnauthorized, errcode.CodeUnauthorized, "请先登录")
 		return
 	}
 
-	// 2. 升级前复核短令牌对应登录态仍有效
-	if !s.verifyConsumedTicket(r.Context(), consumed) {
-		writeJSONError(w, http.StatusUnauthorized, errcode.CodeUnauthorized, "请先登录")
-		return
-	}
-
-	// 3. 鉴权全部通过后升级为 WebSocket 连接并登记路由租约
+	// 票据由 TicketConsumer 原子核销，复核短令牌通过后才升级。
 	wsConn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		logger.L().Info("ws upgrade failed", zap.Error(err))
@@ -131,8 +169,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conn := newConnection(wsConn, consumed, s.cfg, s.registry, s.commands)
-	if s.registry != nil {
-		s.registry.Register(r.Context(), conn)
+	s.registry.Register(r.Context(), conn)
+	// 处理 Upgrade 与 CloseAll 交错时刚完成登记的连接。
+	s.lifecycleMu.Lock()
+	stopping := s.drained != nil
+	s.lifecycleMu.Unlock()
+	if stopping {
+		conn.Close()
+		return
 	}
 	logger.L().Info("ws connection established",
 		zap.String("actorType", conn.ActorType()),
@@ -145,16 +189,20 @@ func (s *Server) verifyConsumedTicket(ctx context.Context, consumed *ConsumedTic
 	if consumed.AuthExpiresAtMs <= time.Now().UnixMilli() {
 		return false
 	}
-	if s.verifier == nil {
-		return consumed.ActorType == port.ActorCustomer || consumed.ActorType == port.ActorStaff
+	return verifyIdentity(ctx, s.verifier, consumed.ActorType, consumed.ActorID, consumed.AuthRef)
+}
+
+func verifyIdentity(ctx context.Context, verifier port.AuthVerifier, role, id, ref string) bool {
+	if verifier == nil {
+		return role == port.ActorCustomer || role == port.ActorStaff
 	}
-	switch consumed.ActorType {
+	switch role {
 	case port.ActorCustomer:
-		ident, err := s.verifier.VerifyCustomerAccessToken(ctx, consumed.AuthRef)
-		return err == nil && ident != nil && ident.UserID == consumed.ActorID
+		ident, err := verifier.VerifyCustomerAccessToken(ctx, ref)
+		return err == nil && ident != nil && ident.UserID == id
 	case port.ActorStaff:
-		ident, err := s.verifier.VerifyAdminAccessToken(ctx, consumed.AuthRef)
-		return err == nil && ident != nil && ident.UserID == consumed.ActorID
+		ident, err := verifier.VerifyAdminAccessToken(ctx, ref)
+		return err == nil && ident != nil && ident.UserID == id
 	default:
 		return false
 	}

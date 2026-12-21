@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,35 +20,41 @@ const (
 	defaultRetireDelay    = 15 * time.Second
 )
 
-// Engine 管理不可变 FAQ 内存快照的无锁原子读写（atomic.Pointer[Snapshot]）、增量向量缓存与旧快照延迟退役回收。
+var errEngineClosed = errors.New("faq engine already closed")
+
+// Engine 使用单写者构建不可变快照。读路径只加载 current，不参与构建和退役同步。
 type Engine struct {
-	current      atomic.Pointer[Snapshot]
-	rebuildMu    sync.Mutex
+	current   atomic.Pointer[Snapshot]
+	building  chan struct{}
+	lifetime  context.Context
+	stop      context.CancelFunc
+	closeOnce sync.Once
+
 	retireDelay  time.Duration
 	pendingMu    sync.Mutex
-	pendingClose map[*Snapshot]struct{}
-	embedMu      sync.RWMutex
-	embedCache   map[string][]float32
+	pendingClose map[*Snapshot]*time.Timer
+	retiring     sync.WaitGroup
+
+	embedCache   map[string][]float32 // 仅构建者读写，向量发布后永不修改
 	ragModelsURL string
 	embedModel   string
 	httpClient   *http.Client
-	closed       atomic.Bool
 }
 
-// NewEngine 创建纯 Go Bleve FAQ 检索引擎实例。
 func NewEngine(ragModelsURL string, retireDelay time.Duration) *Engine {
 	if retireDelay < 0 {
 		retireDelay = defaultRetireDelay
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Engine{
+		building:     make(chan struct{}, 1),
+		lifetime:     ctx,
+		stop:         cancel,
 		retireDelay:  retireDelay,
-		pendingClose: make(map[*Snapshot]struct{}),
-		embedCache:   make(map[string][]float32),
+		pendingClose: make(map[*Snapshot]*time.Timer),
 		ragModelsURL: strings.TrimRight(strings.TrimSpace(ragModelsURL), "/"),
 		embedModel:   "BAAI/bge-m3",
-		httpClient: &http.Client{
-			Timeout: 1500 * time.Millisecond,
-		},
+		httpClient:   &http.Client{Timeout: 1500 * time.Millisecond},
 	}
 }
 
@@ -76,38 +83,55 @@ func (e *Engine) PendingRetiredCount() int {
 
 // BuildAndSwap 构建新版本快照并通过 atomic.Pointer 原子热切换，旧快照在宽限期后安全 Close。
 func (e *Engine) BuildAndSwap(ctx context.Context, version int64, items []DocItem, semanticEnabled bool) (*Snapshot, error) {
-	if e.closed.Load() {
-		return nil, errors.New("faq engine already closed")
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-e.lifetime.Done():
+		return nil, errEngineClosed
+	case e.building <- struct{}{}:
 	}
-	e.rebuildMu.Lock()
-	defer e.rebuildMu.Unlock()
-
-	if e.closed.Load() {
-		return nil, errors.New("faq engine already closed")
+	defer func() { <-e.building }()
+	if e.lifetime.Err() != nil {
+		return nil, errEngineClosed
 	}
+	buildCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(e.lifetime, cancel)
+	defer stop()
+	defer cancel()
 
-	// 1. 冷启动尚无快照且开启语义计算时，先毫秒级发布纯文本快照，防止首次查询等待向量 HTTP
-	if e.current.Load() == nil && semanticEnabled && e.ragModelsURL != "" && len(items) > 0 {
-		if boot, err := BuildSnapshot(version, items, nil); err == nil {
-			if !e.current.CompareAndSwap(nil, boot) {
-				_ = boot.Close()
-			}
-		}
-	}
-
-	// 2. 可选批量计算/复用语义向量（推理服务离线时自动优雅降级为纯 BM25）
 	var vectors map[string][]float32
 	if semanticEnabled && e.ragModelsURL != "" && len(items) > 0 {
-		vectors = e.computeVectors(ctx, items)
+		// 首次启动先让 BM25 可用，向量端不可达时保留这份快照。
+		var boot *Snapshot
+		if e.Current() == nil {
+			var err error
+			boot, err = e.buildAndPublish(buildCtx, version, items, nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		vectors = e.computeVectors(buildCtx, items)
+		if err := buildCtx.Err(); err != nil {
+			return nil, err
+		}
+		e.embedCache = vectors
+		if boot != nil && len(vectors) == 0 {
+			return boot, nil
+		}
 	}
+	return e.buildAndPublish(buildCtx, version, items, vectors)
+}
 
-	// 3. 构建新快照并原子替换，旧快照进入延迟退役队列
-	next, err := BuildSnapshot(version, items, vectors)
+func (e *Engine) buildAndPublish(ctx context.Context, version int64, items []DocItem, vectors map[string][]float32) (*Snapshot, error) {
+	next, err := buildSnapshot(ctx, version, items, vectors)
 	if err != nil {
 		return nil, err
 	}
-	prev := e.current.Swap(next)
-	e.retireSnapshot(prev)
+	if err := ctx.Err(); err != nil {
+		_ = next.Close()
+		return nil, err
+	}
+	e.retireSnapshot(e.current.Swap(next))
 	return next, nil
 }
 
@@ -117,35 +141,39 @@ func (e *Engine) EmbedQuery(ctx context.Context, text string) ([]float32, error)
 	if text == "" || e.ragModelsURL == "" {
 		return nil, errors.New("embedding disabled or empty query")
 	}
+	if e.lifetime.Err() != nil {
+		return nil, errEngineClosed
+	}
 	vecs, err := e.requestEmbeddings(ctx, []string{text})
-	if err != nil || len(vecs) == 0 {
-		if err == nil {
-			err = errors.New("empty embedding response")
-		}
+	if err != nil {
 		return nil, err
 	}
 	return vecs[0], nil
 }
 
-// Close 关闭当前快照与所有待退役旧快照，释放内存资源。
+// Close 取消在途构建，等待单写者退出后再接管尚未触发的退役定时器。
 func (e *Engine) Close() error {
-	if e == nil || !e.closed.CompareAndSwap(false, true) {
+	if e == nil {
 		return nil
 	}
-	if cur := e.current.Swap(nil); cur != nil {
-		_ = cur.Close()
-	}
-	e.pendingMu.Lock()
-	retired := make([]*Snapshot, 0, len(e.pendingClose))
-	for snap := range e.pendingClose {
-		retired = append(retired, snap)
-	}
-	e.pendingClose = make(map[*Snapshot]struct{})
-	e.pendingMu.Unlock()
-
-	for _, snap := range retired {
-		_ = snap.Close()
-	}
+	e.closeOnce.Do(func() {
+		e.stop()
+		e.building <- struct{}{}
+		defer func() { <-e.building }()
+		_ = e.current.Swap(nil).Close()
+		e.embedCache = nil
+		e.pendingMu.Lock()
+		pending := e.pendingClose
+		e.pendingClose = nil
+		e.pendingMu.Unlock()
+		for snap, timer := range pending {
+			if timer.Stop() {
+				_ = snap.Close()
+				e.retiring.Done()
+			}
+		}
+		e.retiring.Wait()
+	})
 	return nil
 }
 
@@ -153,84 +181,56 @@ func (e *Engine) retireSnapshot(prev *Snapshot) {
 	if prev == nil {
 		return
 	}
-	if e.retireDelay <= 0 || e.closed.Load() {
+	if e.retireDelay <= 0 {
 		_ = prev.Close()
 		return
 	}
 	e.pendingMu.Lock()
-	e.pendingClose[prev] = struct{}{}
-	e.pendingMu.Unlock()
-
-	time.AfterFunc(e.retireDelay, func() {
+	defer e.pendingMu.Unlock()
+	e.retiring.Add(1)
+	e.pendingClose[prev] = time.AfterFunc(e.retireDelay, func() {
+		defer e.retiring.Done()
+		_ = prev.Close()
 		e.pendingMu.Lock()
-		_, exists := e.pendingClose[prev]
 		delete(e.pendingClose, prev)
 		e.pendingMu.Unlock()
-		if exists {
-			_ = prev.Close()
-		}
 	})
 }
 
+// computeVectors 复用仍在索引内的向量，以新映射一次性淘汰下架问题。
 func (e *Engine) computeVectors(ctx context.Context, items []DocItem) map[string][]float32 {
-	activeSet := make(map[string]struct{}, len(items)*2)
-	for _, it := range items {
-		if q := strings.TrimSpace(it.Question); q != "" {
-			activeSet[q] = struct{}{}
+	result := make(map[string][]float32, len(items)*2)
+	var missing []string
+	collect := func(text string) {
+		text = strings.TrimSpace(text)
+		if _, seen := result[text]; seen || text == "" {
+			return
 		}
-		for _, v := range it.Variants {
-			if vq := strings.TrimSpace(v.Question); vq != "" {
-				activeSet[vq] = struct{}{}
-			}
-		}
-	}
-	if len(activeSet) == 0 {
-		return nil
-	}
-
-	result := make(map[string][]float32, len(activeSet))
-	var uncached []string
-
-	e.embedMu.RLock()
-	for text := range activeSet {
-		if cached, ok := e.embedCache[text]; ok && len(cached) > 0 {
-			result[text] = cached
-		} else {
-			uncached = append(uncached, text)
+		result[text] = e.embedCache[text]
+		if len(result[text]) == 0 {
+			missing = append(missing, text)
 		}
 	}
-	e.embedMu.RUnlock()
-
-	for from := 0; from < len(uncached); from += defaultEmbedBatchSize {
-		to := from + defaultEmbedBatchSize
-		if to > len(uncached) {
-			to = len(uncached)
+	for i := range items {
+		collect(items[i].Question)
+		for _, v := range items[i].Variants {
+			collect(v.Question)
 		}
-		batch := uncached[from:to]
-		vecs, err := e.requestEmbeddings(ctx, batch)
-		if err != nil || len(vecs) != len(batch) {
-			// 推理服务未启动或超时时立刻停止本轮后续批次，避免阻塞索引刷新
+	}
+	for batch := range slices.Chunk(missing, defaultEmbedBatchSize) {
+		vectors, err := e.requestEmbeddings(ctx, batch)
+		if err != nil {
 			break
 		}
-		e.embedMu.Lock()
 		for i, text := range batch {
-			if len(vecs[i]) > 0 {
-				e.embedCache[text] = vecs[i]
-				result[text] = vecs[i]
-			}
-		}
-		e.embedMu.Unlock()
-	}
-
-	// 清理已下架词条的旧缓存向量
-	e.embedMu.Lock()
-	for k := range e.embedCache {
-		if _, active := activeSet[k]; !active {
-			delete(e.embedCache, k)
+			result[text] = vectors[i]
 		}
 	}
-	e.embedMu.Unlock()
-
+	for _, text := range missing {
+		if len(result[text]) == 0 {
+			delete(result, text)
+		}
+	}
 	return result
 }
 
@@ -242,7 +242,7 @@ type embedReqPayload struct {
 
 type embedRespPayload struct {
 	Data []struct {
-		Index     int       `json:"index"`
+		Index     *int      `json:"index"`
 		Embedding []float32 `json:"embedding"`
 	} `json:"data"`
 }
@@ -256,10 +256,7 @@ func (e *Engine) requestEmbeddings(ctx context.Context, texts []string) ([][]flo
 	if err != nil {
 		return nil, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, e.ragModelsURL+"/v1/embeddings", bytes.NewReader(bodyBytes))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.ragModelsURL+"/v1/embeddings", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -285,11 +282,17 @@ func (e *Engine) requestEmbeddings(ctx context.Context, texts []string) ([][]flo
 
 	out := make([][]float32, len(texts))
 	for i, item := range parsed.Data {
-		idx := item.Index
+		idx := i
+		if item.Index != nil {
+			idx = *item.Index
+		}
 		if idx < 0 || idx >= len(texts) || out[idx] != nil {
-			idx = i
+			return nil, errors.New("invalid embedding index")
 		}
 		out[idx] = normalizeL2(item.Embedding)
+		if len(out[idx]) == 0 {
+			return nil, errors.New("empty or invalid embedding")
+		}
 	}
 	return out, nil
 }
@@ -299,20 +302,18 @@ func normalizeL2(vec []float32) []float32 {
 		return nil
 	}
 	var normSq float64
-	out := make([]float32, len(vec))
-	for i, v := range vec {
+	for _, v := range vec {
 		val := float64(v)
 		if math.IsNaN(val) || math.IsInf(val, 0) {
 			return nil
 		}
-		out[i] = v
 		normSq += val * val
 	}
 	if normSq > 0 {
 		inv := float32(1.0 / math.Sqrt(normSq))
-		for i := range out {
-			out[i] *= inv
+		for i := range vec {
+			vec[i] *= inv
 		}
 	}
-	return out
+	return vec
 }

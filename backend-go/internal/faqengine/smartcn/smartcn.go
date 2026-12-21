@@ -9,10 +9,11 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/blevesearch/go-porterstemmer"
 )
@@ -20,23 +21,22 @@ import (
 //go:embed dictionary.bin.gz
 var embeddedDict []byte
 
-var (
-	loadOnce sync.Once
+type dictionary struct {
 	words    map[string]int
 	prefixes map[string]bool
 	bigrams  map[uint64]int
-)
+}
+
+var loadDictionary = sync.OnceValue(readDictionary)
 
 const (
-	catWhitespace = 0
-	catHan        = 1
-	catASCIILett  = 2
-	catASCIIDigit = 3
-	catDelimiter  = 4
-	catFullLett   = 5
-	catFullDigit  = 6
-	catSurrogate  = 7
-	catOther      = 8
+	catWhitespace = iota
+	catHan
+	catLetter
+	catDigit
+	catDelimiter
+	catSurrogate
+	catOther
 
 	markerStart = "始##始"
 	markerEnd   = "末##末"
@@ -45,60 +45,66 @@ const (
 	maxWordFreq = 2159997.0
 )
 
-func ensureLoaded() {
-	loadOnce.Do(func() {
-		gz, err := gzip.NewReader(bytes.NewReader(embeddedDict))
-		if err != nil {
-			panic("smartcn: open embedded dictionary: " + err.Error())
+func readDictionary() *dictionary {
+	gz, err := gzip.NewReader(bytes.NewReader(embeddedDict))
+	if err != nil {
+		panic("smartcn: open embedded dictionary: " + err.Error())
+	}
+	defer gz.Close()
+	read := func(buf []byte) {
+		if _, err := io.ReadFull(gz, buf); err != nil {
+			panic("smartcn: decode embedded dictionary: " + err.Error())
 		}
-		defer gz.Close()
-
-		mustRead := func(v any) {
-			if err := binary.Read(gz, binary.BigEndian, v); err != nil {
-				panic("smartcn: decode embedded dictionary: " + err.Error())
+	}
+	var header [8]byte
+	readInt := func() int {
+		read(header[:4])
+		return int(int32(binary.BigEndian.Uint32(header[:4])))
+	}
+	count := readInt()
+	d := &dictionary{words: make(map[string]int, count), prefixes: make(map[string]bool, count)}
+	var buf []byte
+	for range count {
+		size := readInt()
+		if cap(buf) < size {
+			buf = make([]byte, size)
+		}
+		read(buf[:size])
+		word := string(buf[:size])
+		d.words[word] = readInt()
+		for offset := range word {
+			if offset != 0 {
+				d.prefixes[word[:offset]] = true
 			}
 		}
-
-		var wordCount int32
-		mustRead(&wordCount)
-		words = make(map[string]int, wordCount)
-		prefixes = make(map[string]bool, wordCount)
-
-		for i := int32(0); i < wordCount; i++ {
-			var byteLen, freq int32
-			mustRead(&byteLen)
-			buf := make([]byte, byteLen)
-			if _, err := io.ReadFull(gz, buf); err != nil {
-				panic("smartcn: read word entry: " + err.Error())
-			}
-			mustRead(&freq)
-
-			w := string(buf)
-			words[w] = int(freq)
-			runes := []rune(w)
-			for k := 1; k < len(runes); k++ {
-				prefixes[string(runes[:k])] = true
-			}
-		}
-
-		var bigramCount int32
-		mustRead(&bigramCount)
-		bigrams = make(map[uint64]int, bigramCount)
-		for i := int32(0); i < bigramCount; i++ {
-			var h uint64
-			var freq int32
-			mustRead(&h)
-			mustRead(&freq)
-			bigrams[h] = int(freq)
-		}
-	})
+	}
+	count = readInt()
+	d.bigrams = make(map[uint64]int, count)
+	for range count {
+		read(header[:])
+		key := binary.BigEndian.Uint64(header[:])
+		d.bigrams[key] = readInt()
+	}
+	return d
 }
 
-func fnvUTF16Hash(s string) uint64 {
-	h := uint64(0xcbf29ce484222325)
-	for _, ch := range utf16.Encode([]rune(s)) {
-		h = (h ^ uint64(ch&0xff)) * 1099511628211
-		h = (h ^ uint64(ch>>8)) * 1099511628211
+// 与词典保持一致，依次散列每个 UTF-16 码元的低、高字节，避免拼接二元词和临时切片。
+const fnvOffset uint64 = 0xcbf29ce484222325
+
+func hashUnit(h uint64, ch rune) uint64 {
+	const prime = 1099511628211
+	h = (h ^ uint64(ch&0xff)) * prime
+	return (h ^ uint64(ch>>8)) * prime
+}
+
+func hashUTF16(h uint64, word string) uint64 {
+	for _, ch := range word {
+		if ch > 0xffff {
+			hi, lo := utf16.EncodeRune(ch)
+			h = hashUnit(h, hi)
+			ch = lo
+		}
+		h = hashUnit(h, ch)
 	}
 	return h
 }
@@ -110,17 +116,17 @@ func charCategory(r rune) int {
 	case r >= 0x4E00 && r <= 0x9FA5:
 		return catHan
 	case (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z'):
-		return catASCIILett
+		return catLetter
 	case r >= '0' && r <= '9':
-		return catASCIIDigit
+		return catDigit
 	case strings.ContainsRune(" \t\r\n　", r):
 		return catWhitespace
 	case (r >= 0x21 && r <= 0xBB) || (r >= 0x2010 && r <= 0x2642) || (r >= 0x3001 && r <= 0x301E):
 		return catDelimiter
 	case (r >= 0xFF21 && r <= 0xFF3A) || (r >= 0xFF41 && r <= 0xFF5A):
-		return catFullLett
+		return catLetter
 	case r >= 0xFF10 && r <= 0xFF19:
-		return catFullDigit
+		return catDigit
 	case r >= 0xFE30 && r <= 0xFF63:
 		return catDelimiter
 	default:
@@ -129,193 +135,144 @@ func charCategory(r rune) int {
 }
 
 type latticeNode struct {
-	word  string
-	raw   string
-	start int
-	end   int
-	freq  int
-	kind  int
+	word       string
+	start, end int
+	freq, kind int
 }
 
-// Tokens 对输入的中英文混合句子执行 HHMM Viterbi 最短路分词、全半角小写归一与 Porter 英文词干提取。
+// Tokens 按句执行 HHMM Viterbi 分词和 Porter 词干提取。
 func Tokens(text string) []string {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	ensureLoaded()
-
+	d := loadDictionary()
 	var out []string
 	start := 0
-	for idx, r := range text {
-		if strings.ContainsRune("。！？", r) {
-			end := idx + len(string(r))
-			out = append(out, segmentClause(text[start:end])...)
+	for i, r := range text {
+		if r == '。' || r == '！' || r == '？' {
+			end := i + utf8.RuneLen(r)
+			out = d.segment(out, []rune(text[start:end]))
 			start = end
 		}
 	}
 	if start < len(text) {
-		out = append(out, segmentClause(text[start:])...)
+		out = d.segment(out, []rune(text[start:]))
 	}
 	return out
 }
 
-func segmentClause(clause string) []string {
-	runes := []rune(clause)
-	if len(runes) == 0 {
-		return nil
-	}
-
-	byStart := make(map[int][]latticeNode, len(runes)+2)
-	addNode := func(word string, start, end, kind, freq int) {
-		lo := max(0, start)
-		hi := min(len(runes), end)
-		byStart[start] = append(byStart[start], latticeNode{
-			word:  word,
-			raw:   string(runes[lo:hi]),
-			start: start,
-			end:   end,
-			freq:  freq,
-			kind:  kind,
-		})
-	}
-
-	for i := 0; i < len(runes); {
-		kind := charCategory(runes[i])
+// 节点按起点和词长递增。offsets[p] 指向 p 处或其后首个非空白节点。
+func (d *dictionary) lattice(text []rune) ([]latticeNode, []int) {
+	nodes := make([]latticeNode, 0, 2*len(text)+2)
+	nodes = append(nodes, latticeNode{word: markerStart, start: -1, freq: d.words[markerStart]})
+	offsets := make([]int, len(text)+1)
+	for i := 0; i < len(text); {
+		offsets[i] = len(nodes)
+		kind := charCategory(text[i])
 		switch kind {
 		case catWhitespace:
 			i++
 		case catHan:
-			w := string(runes[i])
-			addNode(w, i, i+1, catHan, words[w])
-			j := i + 1
-			for prefixes[w] || words[w] > 0 {
-				for j < len(runes) && charCategory(runes[j]) == catWhitespace {
-					j++
-				}
-				if j >= len(runes) || charCategory(runes[j]) != catHan {
-					break
-				}
-				w += string(runes[j])
-				j++
-				if freq, ok := words[w]; ok {
-					addNode(w, i, j, catHan, freq)
-				}
-			}
+			nodes = d.appendHan(nodes, text, i)
 			i++
-		case catASCIILett, catFullLett, catASCIIDigit, catFullDigit:
-			isLetter := kind == catASCIILett || kind == catFullLett
-			hasFullWidth := kind == catFullLett || kind == catFullDigit
-			j := i + 1
-			for j < len(runes) {
-				nextKind := charCategory(runes[j])
-				nextLetter := nextKind == catASCIILett || nextKind == catFullLett
-				nextDigit := nextKind == catASCIIDigit || nextKind == catFullDigit
-				if (isLetter && nextLetter) || (!isLetter && nextDigit) {
-					hasFullWidth = hasFullWidth || nextKind == catFullLett || nextKind == catFullDigit
-					j++
-				} else {
-					break
-				}
+		case catLetter, catDigit:
+			end := i + 1
+			for end < len(text) && charCategory(text[end]) == kind {
+				end++
 			}
-			placeholder := markerStr
-			if !isLetter {
-				placeholder = markerNum
+			word := markerStr
+			if kind == catDigit {
+				word = markerNum
 			}
-			effKind := kind
-			if hasFullWidth {
-				if effKind == catASCIILett {
-					effKind = catFullLett
-				} else if effKind == catASCIIDigit {
-					effKind = catFullDigit
-				}
-			}
-			addNode(placeholder, i, j, effKind, words[placeholder])
-			i = j
-		case catDelimiter:
-			addNode(string(runes[i]), i, i+1, kind, int(maxWordFreq))
-			i++
-		case catSurrogate:
-			addNode(string(runes[i]), i, i+1, kind, 0)
-			i++
+			nodes = append(nodes, latticeNode{word: word, start: i, end: end, freq: d.words[word], kind: kind})
+			i = end
 		default:
-			addNode(markerStr, i, i+1, kind, words[markerStr])
+			word, freq := markerStr, d.words[markerStr]
+			if kind == catDelimiter {
+				word, freq = string(text[i]), int(maxWordFreq)
+			} else if kind == catSurrogate {
+				word, freq = string(text[i]), 0
+			}
+			nodes = append(nodes, latticeNode{word: word, start: i, end: i + 1, freq: freq, kind: kind})
 			i++
 		}
 	}
+	offsets[len(text)] = len(nodes)
+	nodes = append(nodes, latticeNode{word: markerEnd, start: len(text), end: len(text) + 1, freq: d.words[markerEnd]})
+	return nodes, offsets
+}
 
-	byStart[-1] = []latticeNode{{word: markerStart, start: -1, end: 0, freq: words[markerStart]}}
-	byStart[len(runes)] = []latticeNode{{word: markerEnd, start: len(runes), end: len(runes) + 1, freq: words[markerEnd]}}
-
-	starts := make([]int, 0, len(byStart))
-	for pos := range byStart {
-		starts = append(starts, pos)
-	}
-	sort.Ints(starts)
-
-	var nodes []latticeNode
-	nodeIdxByStart := make(map[int][]int, len(starts))
-	for _, pos := range starts {
-		for _, n := range byStart[pos] {
-			nodeIdxByStart[pos] = append(nodeIdxByStart[pos], len(nodes))
-			nodes = append(nodes, n)
+func (d *dictionary) appendHan(nodes []latticeNode, text []rune, start int) []latticeNode {
+	word := string(text[start])
+	nodes = append(nodes, latticeNode{word: word, start: start, end: start + 1, kind: catHan, freq: d.words[word]})
+	for j := start + 1; j < len(text) && d.prefixes[word]; j++ {
+		if charCategory(text[j]) == catWhitespace {
+			continue
+		}
+		if charCategory(text[j]) != catHan {
+			break
+		}
+		word += string(text[j])
+		if freq, ok := d.words[word]; ok {
+			nodes = append(nodes, latticeNode{word: word, start: start, end: j + 1, kind: catHan, freq: freq})
 		}
 	}
+	return nodes
+}
 
-	// Viterbi 最短路动态规划求解最优词图切分路径
+func (d *dictionary) shortestPath(nodes []latticeNode, offsets []int) []int {
+	const tinySmooth = 1.0 / maxWordFreq
 	dist := make([]float64, len(nodes))
 	prev := make([]int, len(nodes))
-	for idx := 1; idx < len(nodes); idx++ {
-		dist[idx] = math.MaxFloat64
+	for i := 1; i < len(nodes); i++ {
+		dist[i] = math.MaxFloat64
 	}
-
-	const tinySmooth = 1.0 / maxWordFreq
-	for fromIdx, cur := range nodes {
-		nextPosIdx := sort.SearchInts(starts, cur.end)
-		if nextPosIdx >= len(starts) {
-			continue
-		}
-		for _, toIdx := range nodeIdxByStart[starts[nextPosIdx]] {
-			nxt := nodes[toIdx]
-			biFreq := float64(bigrams[fnvUTF16Hash(cur.word+"@"+nxt.word)])
-			prob := 0.1*(1.0+float64(cur.freq))/maxWordFreq +
-				0.9*((1.0-tinySmooth)*biFreq/(1.0+float64(cur.freq))+tinySmooth)
-			cost := -math.Log(prob)
-			if dist[fromIdx]+cost < dist[toIdx] {
-				dist[toIdx] = dist[fromIdx] + cost
-				prev[toIdx] = fromIdx
+	for from, cur := range nodes[:len(nodes)-1] {
+		first := offsets[cur.end]
+		prefix := hashUnit(hashUTF16(fnvOffset, cur.word), '@')
+		freq := 1.0 + float64(cur.freq)
+		for to := first; to < len(nodes) && nodes[to].start == nodes[first].start; to++ {
+			biFreq := float64(d.bigrams[hashUTF16(prefix, nodes[to].word)])
+			prob := 0.1*freq/maxWordFreq + 0.9*((1.0-tinySmooth)*biFreq/freq+tinySmooth)
+			if cost := dist[from] - math.Log(prob); cost < dist[to] {
+				dist[to], prev[to] = cost, from
 			}
 		}
 	}
+	return prev
+}
 
-	var revPath []int
-	for at := len(nodes) - 1; at != 0; at = prev[at] {
-		revPath = append(revPath, at)
-	}
-
-	out := make([]string, 0, len(revPath))
-	for idx := len(revPath) - 1; idx >= 0; idx-- {
-		t := nodes[revPath[idx]]
-		if t.start == len(runes) || t.kind == catDelimiter {
+func (d *dictionary) segment(out []string, text []rune) []string {
+	nodes, offsets := d.lattice(text)
+	prev := d.shortestPath(nodes, offsets)
+	start := len(out)
+	for i := prev[len(nodes)-1]; i != 0; i = prev[i] {
+		node := nodes[i]
+		if node.kind == catDelimiter {
 			continue
 		}
-		term := t.word
-		if t.kind == catASCIILett || t.kind == catASCIIDigit || t.kind == catFullLett || t.kind == catFullDigit || t.kind == catOther {
-			rawRunes := []rune(t.raw)
-			for k, ch := range rawRunes {
-				if (t.kind == catFullLett || t.kind == catFullDigit) && ch >= 0xFF10 {
-					ch -= 0xFEE0
-				}
-				if ch >= 'A' && ch <= 'Z' {
-					ch += 32
-				}
-				rawRunes[k] = ch
-			}
-			term = string(rawRunes)
-		}
-		stemmed := string(porterstemmer.StemWithoutLowerCasing([]rune(term)))
-		if stemmed != "" {
-			out = append(out, stemmed)
+		if term := node.term(text); term != "" {
+			out = append(out, term)
 		}
 	}
+	slices.Reverse(out[start:])
 	return out
+}
+
+func (n latticeNode) term(text []rune) string {
+	if n.kind == catHan || n.kind == catSurrogate {
+		return n.word
+	}
+	// 回溯路径的片段彼此不重叠，直接在本句私有的 rune 切片上归一化。
+	raw := text[n.start:n.end]
+	for i, ch := range raw {
+		if (n.kind == catLetter || n.kind == catDigit) && ch >= 0xFF10 {
+			ch -= 0xFEE0
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		raw[i] = ch
+	}
+	return string(porterstemmer.StemWithoutLowerCasing(raw[:len(raw):len(raw)]))
 }
