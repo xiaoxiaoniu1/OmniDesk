@@ -1,14 +1,17 @@
 package app_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,137 +24,178 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/config"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/model"
 	imservice "github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/service/im"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/ws"
+	"google.golang.org/grpc/test/bufconn"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
 
-func pctDur(d []time.Duration, p float64) time.Duration {
-	if len(d) == 0 {
-		return 0
-	}
-	return d[int(float64(len(d)-1)*p)]
-}
-
-func TestWebSocketAndOutboxEndToEndLatencyBenchmark(t *testing.T) {
-	// 使用 WAL 模式的临时 SQLite 文件，既支持多连接并发共享同一套表结构，又真实计入磁盘事务落库耗时
-	dbFile := filepath.Join(t.TempDir(), "bench_e2e.db")
-	db, err := gorm.Open(sqlite.Open(dbFile+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"), &gorm.Config{
-		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
-	})
+func benchmarkApp(t *testing.T) *app.Application {
+	t.Helper()
+	// 使用文件型 WAL 计入事务落盘时间，允许会话和配置查询复用不同连接。
+	dsn := filepath.Join(t.TempDir(), "bench.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
 	if err != nil {
-		t.Fatalf("open wal sqlite: %v", err)
+		t.Fatal(err)
 	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
 	if err := db.AutoMigrate(model.AllModels()...); err != nil {
-		t.Fatalf("automigrate: %v", err)
+		t.Fatal(err)
 	}
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer rdb.Close()
 
+	mr := miniredis.NewMiniRedis()
+	t.Cleanup(mr.Close)
+	rdb := redis.NewClient(&redis.Options{
+		Dialer: func(context.Context, string, string) (net.Conn, error) { return mr.Dial() },
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
 	cfg, err := config.Load("")
 	if err != nil {
-		t.Fatalf("load config: %v", err)
+		t.Fatal(err)
 	}
 	cfg.Kafka.Enabled = false
 	cfg.IM.LocalReplyEnabled = false
 	cfg.IM.SendPermitsPerSecond = 10000
-
-	application, err := app.New(cfg, db, rdb, nil)
+	a, err := app.New(cfg, db, rdb, nil)
 	if err != nil {
-		t.Fatalf("new app: %v", err)
+		t.Fatal(err)
 	}
-	defer application.Shutdown(context.Background())
+	t.Cleanup(func() { a.Shutdown(context.Background()) })
+	return a
+}
 
-	httpSrv := httptest.NewServer(application.Router)
-	defer httpSrv.Close()
-	wsSrv := httptest.NewServer(application.WSServer.Handler())
-	defer wsSrv.Close()
+// 优先使用回环网络。禁止绑定端口时通过内存连接执行同一套 HTTP 和 WebSocket 协议。
+func testServer(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if errors.Is(err, os.ErrPermission) {
+		lis = bufconn.Listen(1 << 20)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	srv := &httptest.Server{Listener: lis, Config: &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second}}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	if mem, ok := lis.(*bufconn.Listener); ok {
+		srv.Client().Transport.(*http.Transport).DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { return mem.DialContext(ctx) }
+	}
+	srv.Client().Timeout = 5 * time.Second
+	return srv
+}
 
-	// 1. 登录并打开会话、申请一次性 WS Ticket
-	loginBody, _ := json.Marshal(map[string]string{"username": "bench_ws_user", "password": "Password123!"})
-	resp, err := http.Post(httpSrv.URL+"/api/client/login/account", "application/json", bytes.NewReader(loginBody))
+func requestData[T any](t *testing.T, srv *httptest.Server, method, path, token, body string) T {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, strings.NewReader(body))
 	if err != nil {
-		t.Fatalf("login post: %v", err)
+		t.Fatal(err)
 	}
-	var loginRes struct {
-		Data struct {
-			AccessToken string `json:"access_token"`
-		} `json:"data"`
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&loginRes)
-	_ = resp.Body.Close()
-	token := loginRes.Data.AccessToken
-
-	var convWrap struct {
-		Data imservice.ConversationDTO `json:"data"`
-	}
-	reqConv, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/api/client/im/conversation", nil)
-	reqConv.Header.Set("Authorization", "Bearer "+token)
-	rConv, err := http.DefaultClient.Do(reqConv)
+	resp, err := srv.Client().Do(req)
 	if err != nil {
-		t.Fatalf("open conv: %v", err)
+		t.Fatal(err)
 	}
-	_ = json.NewDecoder(rConv.Body).Decode(&convWrap)
-	_ = rConv.Body.Close()
-	convID := convWrap.Data.ConversationID
+	defer resp.Body.Close()
+	var result struct {
+		Code string
+		Data T
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	if resp.StatusCode != http.StatusOK || result.Code != "0000" {
+		t.Fatalf("%s: http=%d code=%s", path, resp.StatusCode, result.Code)
+	}
+	return result.Data
+}
 
-	var ticketWrap struct {
-		Data imservice.WsTicketDTO `json:"data"`
+func openConversation(t *testing.T, a *app.Application) (*websocket.Conn, string) {
+	t.Helper()
+	api := testServer(t, a.Router)
+	gateway := testServer(t, a.WSServer.Handler())
+	login := requestData[struct {
+		Token string `json:"access_token"`
+	}](t, api, "POST", "/api/client/login/account", "", `{"username":"bench_ws_user","password":"Password123!"}`)
+	conv := requestData[imservice.ConversationDTO](t, api, "GET", "/api/client/im/conversation", login.Token, "")
+	ticket := requestData[imservice.WsTicketDTO](t, api, "POST", "/api/client/im/ws-ticket", login.Token, "")
+	if conv.ConversationID == "" || ticket.Ticket == "" {
+		t.Fatal("missing conversation or ticket")
 	}
-	reqTicket, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/client/im/ws-ticket", nil)
-	reqTicket.Header.Set("Authorization", "Bearer "+token)
-	rTicket, err := http.DefaultClient.Do(reqTicket)
+
+	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second, NetDialContext: gateway.Client().Transport.(*http.Transport).DialContext}
+	endpoint := "ws" + strings.TrimPrefix(gateway.URL, "http") + "/ws/im?ticket=" + url.QueryEscape(ticket.Ticket)
+	conn, resp, err := dialer.DialContext(t.Context(), endpoint, nil)
+	if resp != nil {
+		resp.Body.Close()
+	}
 	if err != nil {
-		t.Fatalf("ws ticket: %v", err)
+		t.Fatalf("websocket handshake failed: %T", err)
 	}
-	_ = json.NewDecoder(rTicket.Body).Decode(&ticketWrap)
-	_ = rTicket.Body.Close()
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn, conv.ConversationID
+}
 
-	// 2. 建立真实 WebSocket 连接并实测 200 条完整事务落库消息（WS send -> GORM Tx 写 im_message + im_outbox -> 32-Shard Registry Ack）
-	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http") + "/ws/im?ticket=" + ticketWrap.Data.Ticket
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial ws: %v", err)
+func TestWebSocketAndOutboxEndToEndLatencyBenchmark(t *testing.T) {
+	a := benchmarkApp(t)
+	conn, convID := openConversation(t, a)
+	created := a.DB.Model(&model.IMOutbox{}).Where("aggregate_id = ? AND event_type = ?", convID, ws.EventMessageCreated)
+	var initial int64
+	if err := created.Count(&initial).Error; err != nil {
+		t.Fatal(err)
 	}
-	defer conn.Close()
-
-	const totalMsgs = 200
-	var rtts []time.Duration
-	batchStart := time.Now()
-	for i := 0; i < totalMsgs; i++ {
-		reqID := fmt.Sprintf("req_%d", i)
-		clientMsgID := fmt.Sprintf("cmsg_bench_%08d", i)
-		frame := map[string]any{
-			"type":            "message.send",
-			"request_id":      reqID,
-			"conversation_id": convID,
-			"payload": map[string]any{
-				"client_msg_id": clientMsgID,
-				"content":       fmt.Sprintf("压测消息正文 #%d", i),
-			},
+	const total = 200
+	rtts := make([]time.Duration, total)
+	start := time.Now()
+	for i := range total {
+		id := fmt.Sprintf("req_%d", i)
+		frame := ws.EventEnvelope{
+			Type: ws.EventMessageSend, RequestID: id, ConversationID: convID,
+			Payload: map[string]any{"client_msg_id": fmt.Sprintf("cmsg_bench_%08d", i), "content": fmt.Sprintf("压测消息正文 #%d", i)},
 		}
-		t0 := time.Now()
+		sent := time.Now()
+		deadline := sent.Add(3 * time.Second)
+		if err := conn.SetWriteDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
 		if err := conn.WriteJSON(frame); err != nil {
-			t.Fatalf("write ws %d: %v", i, err)
+			t.Fatalf("send %d: %v", i, err)
 		}
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-			var evt map[string]any
-			if err := conn.ReadJSON(&evt); err != nil {
-				t.Fatalf("read ws %d: %v", i, err)
+			var event ws.EventEnvelope
+			if err := conn.ReadJSON(&event); err != nil {
+				t.Fatalf("read %d: %v", i, err)
 			}
-			if evt["type"] == "error" {
-				t.Fatalf("ws returned error frame on msg %d: %v", i, evt)
+			if event.Type == ws.EventError {
+				t.Fatalf("error frame for request %d", i)
 			}
-			if evt["type"] == "message.accepted" && evt["request_id"] == reqID {
-				rtts = append(rtts, time.Since(t0))
+			if event.Type == ws.EventMessageAccepted && event.RequestID == id {
+				rtts[i] = time.Since(sent)
 				break
 			}
 		}
 	}
-	batchElapsed := time.Since(batchStart)
-	sort.Slice(rtts, func(i, j int) bool { return rtts[i] < rtts[j] })
-	t.Logf("[IM WebSocket + WAL Tx + Outbox End-to-End RTT] msgs=%d P50=%v P95=%v P99=%v | SingleConnSerialThroughput=%.0f msg/s",
-		totalMsgs, pctDur(rtts, 0.50), pctDur(rtts, 0.95), pctDur(rtts, 0.99),
-		float64(totalMsgs)/batchElapsed.Seconds())
+	elapsed := time.Since(start)
+	var messages, events int64
+	if err := a.DB.Model(&model.IMMessage{}).Where("conversation_id = ? AND sender_type = ?", convID, "CUSTOMER").Count(&messages).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := created.Count(&events).Error; err != nil {
+		t.Fatal(err)
+	}
+	if messages != total || events-initial != total {
+		t.Fatalf("messages=%d outbox events=%d", messages, events)
+	}
+	slices.Sort(rtts)
+	pct := func(p int) time.Duration { return rtts[(len(rtts)-1)*p/100] }
+	t.Logf("WebSocket + SQLite WAL + Outbox (%s) msgs=%d P50=%v P95=%v P99=%v throughput=%.0f msg/s",
+		conn.RemoteAddr().Network(), total, pct(50), pct(95), pct(99), total/elapsed.Seconds())
 }

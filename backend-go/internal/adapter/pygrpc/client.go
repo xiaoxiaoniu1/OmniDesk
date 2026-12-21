@@ -6,148 +6,149 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	aiv1 "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/ai/v1"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/config"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 var _ port.AiEnginePort = (*Client)(nil)
 
-// Client 实现 port.AiEnginePort，通过 gRPC 调用 Python AI 引擎（LangGraph + PGVector + RAGAS）。
+var errNoClient = status.Error(codes.Unavailable, "ai engine client is not initialized")
+
+// Client 复用到 Python AI 引擎的连接，调用方通过上下文控制每次 RPC 的期限。
 type Client struct {
-	conn *grpc.ClientConn
-	cli  aiv1.AiEngineServiceClient
+	cli   aiv1.AiEngineServiceClient
+	close func() error
 }
 
-// NewClient 根据配置建立到 Python AI 引擎的 gRPC 连接（默认地址 127.0.0.1:50051）。
 func NewClient(cfg config.AIEngineConfig, dialOpts ...grpc.DialOption) (*Client, error) {
-	// 1. 解析目标 gRPC 地址并兜底默认端口
 	addr := strings.TrimSpace(cfg.GRPCAddr)
-	if addr == "" {
+	switch {
+	case addr == "":
 		addr = "127.0.0.1:50051"
-	} else if strings.HasPrefix(addr, ":") {
+	case strings.HasPrefix(addr, ":"):
 		addr = "127.0.0.1" + addr
 	}
-
-	// 2. 默认使用内网明文传输凭证，支持外部覆盖自定义拨号参数
-	opts := make([]grpc.DialOption, 0, len(dialOpts)+1)
-	opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	opts = append(opts, dialOpts...)
-
-	conn, err := grpc.NewClient(addr, opts...)
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	conn, err := grpc.NewClient(addr, append(opts, dialOpts...)...)
 	if err != nil {
-		return nil, fmt.Errorf("create ai engine grpc client (%s): %w", addr, err)
+		return nil, fmt.Errorf("create ai engine grpc client: %w", err)
 	}
-	return &Client{
-		conn: conn,
-		cli:  aiv1.NewAiEngineServiceClient(conn),
-	}, nil
+	return &Client{cli: aiv1.NewAiEngineServiceClient(conn), close: sync.OnceValue(conn.Close)}, nil
 }
 
-// NewClientFromConn 基于已有 gRPC 连接构造适配器（便于单元测试使用 bufconn）。
+// NewClientFromConn 借用连接，关闭连接的责任仍归调用方。
 func NewClientFromConn(cc grpc.ClientConnInterface) *Client {
-	return &Client{
-		cli: aiv1.NewAiEngineServiceClient(cc),
+	if conn, ok := cc.(*grpc.ClientConn); cc == nil || (ok && conn == nil) {
+		return &Client{}
 	}
+	return &Client{cli: aiv1.NewAiEngineServiceClient(cc)}
 }
 
-// Close 释放底层 gRPC 连接。
 func (c *Client) Close() error {
-	if c == nil || c.conn == nil {
+	if c == nil || c.close == nil {
 		return nil
 	}
-	return c.conn.Close()
+	return c.close()
 }
 
-// Health 探测 AI 引擎模型与向量索引就绪状态。
-func (c *Client) Health(ctx context.Context) (*aiv1.HealthResponse, error) {
-	return c.cli.Health(ctx, &aiv1.HealthRequest{})
-}
-
-// StreamAgentReply 调用流式智能体回复 RPC，并将上游 Context 取消或回调中止即时传导给服务端流。
+// StreamAgentReply 串行转发事件，回调退出时一并取消服务端推理。
 func (c *Client) StreamAgentReply(ctx context.Context, req *aiv1.AgentReplyRequest, onEvent func(*aiv1.AgentReplyEvent) error) error {
 	if req == nil {
 		return errors.New("agent reply request is nil")
 	}
-	// 1. 派生可取消子上下文，保证回调提前返回错误时立即终止 gRPC 流以通知 Python 端停止推理
-	streamCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	stream, err := c.cli.StreamAgentReply(streamCtx, req)
-	if err != nil {
+	if c == nil || c.cli == nil {
+		return errNoClient
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	// 2. 循环读取服务端推送的思维链/文本增量或终态事件
-	for {
-		if err := streamCtx.Err(); err != nil {
-			return err
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := c.cli.StreamAgentReply(streamCtx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		ev, recvErr := stream.Recv()
-		if errors.Is(recvErr, io.EOF) {
+		return err
+	}
+	for ctx.Err() == nil {
+		ev, err := stream.Recv()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		if recvErr != nil {
-			return recvErr
+		if err != nil {
+			return err
 		}
 		if onEvent != nil {
-			if cbErr := onEvent(ev); cbErr != nil {
-				cancel()
-				return cbErr
+			if err := onEvent(ev); err != nil {
+				return err
 			}
 		}
 	}
+	return ctx.Err()
 }
 
-// ListKnowledgeDocuments 分页列出知识库文档元数据。
+// 一元调用保留服务端状态码和消息，供业务层映射错误。
+func unary[Req, Resp any](ctx context.Context, c *Client, req *Req,
+	call func(aiv1.AiEngineServiceClient, context.Context, *Req, ...grpc.CallOption) (*Resp, error),
+) (*Resp, error) {
+	if c == nil || c.cli == nil {
+		return nil, errNoClient
+	}
+	return call(c.cli, ctx, req)
+}
+
+func (c *Client) Health(ctx context.Context) (*aiv1.HealthResponse, error) {
+	return unary(ctx, c, &aiv1.HealthRequest{}, aiv1.AiEngineServiceClient.Health)
+}
+
 func (c *Client) ListKnowledgeDocuments(ctx context.Context, req *aiv1.ListKnowledgeDocumentsRequest) (*aiv1.ListKnowledgeDocumentsResponse, error) {
 	if req == nil {
 		req = &aiv1.ListKnowledgeDocumentsRequest{}
 	}
-	return c.cli.ListKnowledgeDocuments(ctx, req)
+	return unary(ctx, c, req, aiv1.AiEngineServiceClient.ListKnowledgeDocuments)
 }
 
-// GetKnowledgeDocument 获取指定 key 的知识库文档正文与元数据。
 func (c *Client) GetKnowledgeDocument(ctx context.Context, key string) (*aiv1.KnowledgeDocumentDetail, error) {
-	return c.cli.GetKnowledgeDocument(ctx, &aiv1.GetKnowledgeDocumentRequest{Key: key})
+	return unary(ctx, c, &aiv1.GetKnowledgeDocumentRequest{Key: key}, aiv1.AiEngineServiceClient.GetKnowledgeDocument)
 }
 
-// SaveKnowledgeDocument 保存知识库文档修改。
 func (c *Client) SaveKnowledgeDocument(ctx context.Context, req *aiv1.SaveKnowledgeDocumentRequest) (*aiv1.KnowledgeDocumentDetail, error) {
 	if req == nil {
 		return nil, errors.New("save knowledge document request is nil")
 	}
-	return c.cli.SaveKnowledgeDocument(ctx, req)
+	return unary(ctx, c, req, aiv1.AiEngineServiceClient.SaveKnowledgeDocument)
 }
 
-// TriggerKnowledgeRefresh 触发单文档增量或全量知识库向量重建。
 func (c *Client) TriggerKnowledgeRefresh(ctx context.Context, key string, forceFull bool) (*aiv1.KnowledgeRefreshStatus, error) {
-	return c.cli.TriggerKnowledgeRefresh(ctx, &aiv1.TriggerKnowledgeRefreshRequest{
-		Key:       key,
-		ForceFull: forceFull,
-	})
+	req := &aiv1.TriggerKnowledgeRefreshRequest{Key: key, ForceFull: forceFull}
+	return unary(ctx, c, req, aiv1.AiEngineServiceClient.TriggerKnowledgeRefresh)
 }
 
-// GetKnowledgeRefreshStatus 查询最近一次知识库索引同步进度。
 func (c *Client) GetKnowledgeRefreshStatus(ctx context.Context) (*aiv1.KnowledgeRefreshStatus, error) {
-	return c.cli.GetKnowledgeRefreshStatus(ctx, &aiv1.GetKnowledgeRefreshStatusRequest{})
+	return unary(ctx, c, &aiv1.GetKnowledgeRefreshStatusRequest{}, aiv1.AiEngineServiceClient.GetKnowledgeRefreshStatus)
 }
 
-// SearchKnowledge 执行混合检索。
 func (c *Client) SearchKnowledge(ctx context.Context, req *aiv1.SearchKnowledgeRequest) (*aiv1.SearchKnowledgeResponse, error) {
 	if req == nil {
 		req = &aiv1.SearchKnowledgeRequest{}
 	}
-	return c.cli.SearchKnowledge(ctx, req)
+	return unary(ctx, c, req, aiv1.AiEngineServiceClient.SearchKnowledge)
 }
 
-// ScoreRagBatch 调用 Python RAGAS 裁判引擎批量算分。
 func (c *Client) ScoreRagBatch(ctx context.Context, req *aiv1.ScoreRagBatchRequest) (*aiv1.ScoreRagBatchResponse, error) {
 	if req == nil {
 		return nil, errors.New("score rag batch request is nil")
 	}
-	return c.cli.ScoreRagBatch(ctx, req)
+	return unary(ctx, c, req, aiv1.AiEngineServiceClient.ScoreRagBatch)
 }

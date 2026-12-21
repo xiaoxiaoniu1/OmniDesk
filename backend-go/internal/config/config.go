@@ -1,8 +1,12 @@
 package config
 
 import (
+	"cmp"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -96,29 +100,29 @@ type KodoConfig struct {
 }
 
 type IMConfig struct {
-	TicketTTLSeconds       int            `mapstructure:"ticket_ttl_seconds"`
-	SessionTTLSeconds      int            `mapstructure:"session_ttl_seconds"`
-	MessageMaxLength       int            `mapstructure:"message_max_length"`
-	FAQSuggestionsLimit    int            `mapstructure:"faq_suggestions_limit"`
-	NoteMaxLength          int            `mapstructure:"note_max_length"`
-	HistoryPageSize        int            `mapstructure:"history_page_size"`
-	OutboxPollMillis       int            `mapstructure:"outbox_poll_millis"`
-	OutboxBatchSize        int            `mapstructure:"outbox_batch_size"`
-	OutboxLeaseSeconds     int            `mapstructure:"outbox_lease_seconds"`
-	OutboxMaxAttempts      int            `mapstructure:"outbox_max_attempts"`
-	OutboxRetentionHours   int            `mapstructure:"outbox_retention_hours"`
-	MaintenanceMillis      int            `mapstructure:"maintenance_millis"`
-	ReaderIdleSeconds      int            `mapstructure:"reader_idle_seconds"`
-	WriterIdleSeconds      int            `mapstructure:"writer_idle_seconds"`
-	AuthCacheSeconds       int            `mapstructure:"auth_cache_seconds"`
-	MaxFrameBytes          int            `mapstructure:"max_frame_bytes"`
-	MaxPendingSyncEvents   int            `mapstructure:"max_pending_sync_events"`
-	SendPermitsPerSecond   int            `mapstructure:"send_permits_per_second"`
-	LocalReplyEnabled      bool           `mapstructure:"local_reply_enabled"`
-	ReplyLeaseSeconds      int            `mapstructure:"reply_lease_seconds"`
-	ReplyTimeoutSeconds    int            `mapstructure:"reply_timeout_seconds"`
-	HistoryLimit           int            `mapstructure:"history_limit"`
-	Assign                 IMAssignConfig `mapstructure:"assign"`
+	TicketTTLSeconds     int            `mapstructure:"ticket_ttl_seconds"`
+	SessionTTLSeconds    int            `mapstructure:"session_ttl_seconds"`
+	MessageMaxLength     int            `mapstructure:"message_max_length"`
+	FAQSuggestionsLimit  int            `mapstructure:"faq_suggestions_limit"`
+	NoteMaxLength        int            `mapstructure:"note_max_length"`
+	HistoryPageSize      int            `mapstructure:"history_page_size"`
+	OutboxPollMillis     int            `mapstructure:"outbox_poll_millis"`
+	OutboxBatchSize      int            `mapstructure:"outbox_batch_size"`
+	OutboxLeaseSeconds   int            `mapstructure:"outbox_lease_seconds"`
+	OutboxMaxAttempts    int            `mapstructure:"outbox_max_attempts"`
+	OutboxRetentionHours int            `mapstructure:"outbox_retention_hours"`
+	MaintenanceMillis    int            `mapstructure:"maintenance_millis"`
+	ReaderIdleSeconds    int            `mapstructure:"reader_idle_seconds"`
+	WriterIdleSeconds    int            `mapstructure:"writer_idle_seconds"`
+	AuthCacheSeconds     int            `mapstructure:"auth_cache_seconds"`
+	MaxFrameBytes        int            `mapstructure:"max_frame_bytes"`
+	MaxPendingSyncEvents int            `mapstructure:"max_pending_sync_events"`
+	SendPermitsPerSecond int            `mapstructure:"send_permits_per_second"`
+	LocalReplyEnabled    bool           `mapstructure:"local_reply_enabled"`
+	ReplyLeaseSeconds    int            `mapstructure:"reply_lease_seconds"`
+	ReplyTimeoutSeconds  int            `mapstructure:"reply_timeout_seconds"`
+	HistoryLimit         int            `mapstructure:"history_limit"`
+	Assign               IMAssignConfig `mapstructure:"assign"`
 }
 
 type IMAssignConfig struct {
@@ -164,11 +168,11 @@ type FAQConfig struct {
 }
 
 type TicketConfig struct {
-	Enabled               bool `mapstructure:"enabled"`
-	InvoiceRequireConfirm bool `mapstructure:"invoice_require_confirm"`
-	DedupWindowMinutes    int  `mapstructure:"dedup_window_minutes"`
-	StatusQueryLimit      int  `mapstructure:"status_query_limit"`
-	SessionStateTTLSeconds int `mapstructure:"session_state_ttl_seconds"`
+	Enabled                bool `mapstructure:"enabled"`
+	InvoiceRequireConfirm  bool `mapstructure:"invoice_require_confirm"`
+	DedupWindowMinutes     int  `mapstructure:"dedup_window_minutes"`
+	StatusQueryLimit       int  `mapstructure:"status_query_limit"`
+	SessionStateTTLSeconds int  `mapstructure:"session_state_ttl_seconds"`
 }
 
 type EvalConfig struct {
@@ -180,153 +184,116 @@ type EvalConfig struct {
 	TraceRetentionDays int    `mapstructure:"trace_retention_days"`
 }
 
-// Load 加载 YAML 配置并融合项目根目录 .env 与系统环境变量。
+// Load 读取 YAML 和可选的 .env。环境变量优先，加载过程不改写进程环境。
 func Load(configPath string) (*Config, error) {
-	_ = godotenv.Load("../.env", ".env")
-
 	v := viper.New()
 	if configPath != "" {
 		v.SetConfigFile(configPath)
 	} else {
 		v.SetConfigName("config")
 		v.SetConfigType("yaml")
-		v.AddConfigPath("./configs")
-		v.AddConfigPath("../configs")
-		v.AddConfigPath(".")
-	}
-	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	v.AutomaticEnv()
-
-	if err := v.ReadInConfig(); err != nil && !os.IsNotExist(err) {
-		// 若未传配置文件则允许走默认值
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return nil, err
+		for _, dir := range []string{"./configs", "../configs", "."} {
+			v.AddConfigPath(dir)
 		}
+	}
+	if err := v.ReadInConfig(); err != nil {
+		var missing viper.ConfigFileNotFoundError
+		if !errors.As(err, &missing) && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("read configuration: %w", err)
+		}
+	}
+	if err := applyEnvOverrides(v); err != nil {
+		return nil, err
 	}
 
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode configuration: %w", err)
 	}
-	applyEnvOverrides(&cfg)
 	applyDefaults(&cfg)
 	return &cfg, nil
 }
 
-func applyEnvOverrides(cfg *Config) {
-	if dsn := os.Getenv("MYSQL_DSN"); dsn != "" {
-		cfg.MySQL.DSN = dsn
+func applyEnvOverrides(v *viper.Viper) error {
+	env := make(map[string]string)
+	for _, path := range []string{".env", "../.env"} {
+		values, err := godotenv.Read(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			var pathErr *fs.PathError
+			if errors.As(err, &pathErr) {
+				return fmt.Errorf("read environment: %w", err)
+			}
+			// 解析器的错误文本可能包含整行密钥。
+			return fmt.Errorf("invalid environment assignment in %s", path)
+		}
+		maps.Copy(env, values)
 	}
-	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
-		cfg.Redis.Addr = addr
+
+	// 这些部署变量即使没有 YAML 对应项也生效，其余字段沿用大写下划线命名。
+	aliases := map[string]string{
+		"mysql.dsn":                "MYSQL_DSN",
+		"redis.addr":               "REDIS_ADDR",
+		"kafka.brokers":            "KAFKA_BROKERS",
+		"kafka.enabled":            "KAFKA_ENABLED",
+		"ai_engine.grpc_addr":      "AI_ENGINE_GRPC_ADDR",
+		"ai_engine.rag_models_url": "RAG_MODELS_BASE_URL",
+		"kodo.access_key":          "QINIU_KODO_ACCESS_KEY",
+		"kodo.secret_key":          "QINIU_KODO_SECRET_KEY",
+		"kodo.domain":              "QINIU_KODO_DOMAIN",
+		"kodo.enabled":             "QINIU_KODO_ENABLED",
+		"auth.admin.smtp_pass":     "SMTP_PASSWORD",
 	}
-	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
-		cfg.Kafka.Brokers = strings.Split(brokers, ",")
-	}
-	if ke := os.Getenv("KAFKA_ENABLED"); ke != "" {
-		if b, err := strconv.ParseBool(ke); err == nil {
-			cfg.Kafka.Enabled = b
+	for _, key := range v.AllKeys() {
+		if _, ok := aliases[key]; !ok {
+			aliases[key] = ""
 		}
 	}
-	if aiAddr := os.Getenv("AI_ENGINE_GRPC_ADDR"); aiAddr != "" {
-		cfg.AIEngine.GRPCAddr = aiAddr
-	}
-	if rm := os.Getenv("RAG_MODELS_BASE_URL"); rm != "" {
-		cfg.AIEngine.RagModelsURL = rm
-	}
-	if ak := os.Getenv("QINIU_KODO_ACCESS_KEY"); ak != "" {
-		cfg.Kodo.AccessKey = ak
-	}
-	if sk := os.Getenv("QINIU_KODO_SECRET_KEY"); sk != "" {
-		cfg.Kodo.SecretKey = sk
-	}
-	if dom := os.Getenv("QINIU_KODO_DOMAIN"); dom != "" {
-		cfg.Kodo.Domain = dom
-	}
-	if ke := os.Getenv("QINIU_KODO_ENABLED"); ke != "" {
-		if b, err := strconv.ParseBool(ke); err == nil {
-			cfg.Kodo.Enabled = b
+	for key, alias := range aliases {
+		name := strings.ToUpper(strings.ReplaceAll(key, ".", "_"))
+		alias = cmp.Or(alias, name)
+		if value := cmp.Or(os.Getenv(alias), os.Getenv(name), env[alias], env[name]); value != "" {
+			v.Set(key, value)
 		}
 	}
-	if sp := os.Getenv("SMTP_PASSWORD"); sp != "" {
-		cfg.Auth.Admin.SMTPPass = sp
-	}
+	return nil
 }
 
 func applyDefaults(cfg *Config) {
-	if cfg.Server.HTTPPort == 0 {
-		cfg.Server.HTTPPort = 8091
-	}
-	if cfg.Server.WSPort == 0 {
-		cfg.Server.WSPort = 8092
-	}
-	if cfg.Server.GRPCToolPort == 0 {
-		cfg.Server.GRPCToolPort = 50052
-	}
-	if cfg.Auth.Admin.SessionCookieName == "" {
-		cfg.Auth.Admin.SessionCookieName = "admin_session"
-	}
-	if cfg.Auth.Admin.AccessTokenTTLSeconds == 0 {
-		cfg.Auth.Admin.AccessTokenTTLSeconds = 1800
-	}
-	if cfg.Auth.Admin.SessionTTLSeconds == 0 {
-		cfg.Auth.Admin.SessionTTLSeconds = 604800
-	}
-	if cfg.Auth.Admin.CodeTTLSeconds == 0 {
-		cfg.Auth.Admin.CodeTTLSeconds = 300
-	}
-	if cfg.Auth.Admin.CodeCooldownSeconds == 0 {
-		cfg.Auth.Admin.CodeCooldownSeconds = 60
-	}
-	if cfg.Auth.Admin.CodeMaxAttempts == 0 {
-		cfg.Auth.Admin.CodeMaxAttempts = 5
-	}
-	if cfg.Auth.Customer.SessionCookieName == "" {
-		cfg.Auth.Customer.SessionCookieName = "customer_session"
-	}
-	if cfg.Auth.Customer.AccessTokenTTLSeconds == 0 {
-		cfg.Auth.Customer.AccessTokenTTLSeconds = 1800
-	}
-	if cfg.Auth.Customer.SessionTTLSeconds == 0 {
-		cfg.Auth.Customer.SessionTTLSeconds = 604800
-	}
-	if cfg.IM.HistoryPageSize == 0 {
-		cfg.IM.HistoryPageSize = 50
-	}
-	if cfg.IM.MessageMaxLength == 0 {
-		cfg.IM.MessageMaxLength = 4000
-	}
-	if cfg.IM.NoteMaxLength == 0 {
-		cfg.IM.NoteMaxLength = 2000
-	}
-	if cfg.IM.TicketTTLSeconds == 0 {
-		cfg.IM.TicketTTLSeconds = 60
-	}
-	if cfg.IM.OutboxBatchSize == 0 {
-		cfg.IM.OutboxBatchSize = 20
-	}
-	if cfg.IM.OutboxLeaseSeconds == 0 {
-		cfg.IM.OutboxLeaseSeconds = 30
-	}
-	if cfg.IM.OutboxMaxAttempts == 0 {
-		cfg.IM.OutboxMaxAttempts = 10
-	}
-	if cfg.IM.ReplyLeaseSeconds == 0 {
-		cfg.IM.ReplyLeaseSeconds = 120
-	}
-	if cfg.IM.ReplyTimeoutSeconds == 0 {
-		cfg.IM.ReplyTimeoutSeconds = 60
-	}
-	if cfg.FAQ.TopK == 0 {
-		cfg.FAQ.TopK = 10
-	}
-	if cfg.FAQ.SuggestionsLimit == 0 {
-		cfg.FAQ.SuggestionsLimit = 8
-	}
-	if cfg.FAQ.HighScore == 0 {
-		cfg.FAQ.HighScore = 3.5
-	}
-	if cfg.FAQ.LowScore == 0 {
-		cfg.FAQ.LowScore = 2.5
-	}
+	server := &cfg.Server
+	server.HTTPPort = cmp.Or(server.HTTPPort, 8091)
+	server.WSPort = cmp.Or(server.WSPort, 8092)
+	server.GRPCToolPort = cmp.Or(server.GRPCToolPort, 50052)
+
+	admin := &cfg.Auth.Admin
+	admin.SessionCookieName = cmp.Or(admin.SessionCookieName, "admin_session")
+	admin.AccessTokenTTLSeconds = cmp.Or(admin.AccessTokenTTLSeconds, 1800)
+	admin.SessionTTLSeconds = cmp.Or(admin.SessionTTLSeconds, 604800)
+	admin.CodeTTLSeconds = cmp.Or(admin.CodeTTLSeconds, 300)
+	admin.CodeCooldownSeconds = cmp.Or(admin.CodeCooldownSeconds, 60)
+	admin.CodeMaxAttempts = cmp.Or(admin.CodeMaxAttempts, 5)
+
+	customer := &cfg.Auth.Customer
+	customer.SessionCookieName = cmp.Or(customer.SessionCookieName, "customer_session")
+	customer.AccessTokenTTLSeconds = cmp.Or(customer.AccessTokenTTLSeconds, 1800)
+	customer.SessionTTLSeconds = cmp.Or(customer.SessionTTLSeconds, 604800)
+
+	im := &cfg.IM
+	im.HistoryPageSize = cmp.Or(im.HistoryPageSize, 50)
+	im.MessageMaxLength = cmp.Or(im.MessageMaxLength, 4000)
+	im.NoteMaxLength = cmp.Or(im.NoteMaxLength, 2000)
+	im.TicketTTLSeconds = cmp.Or(im.TicketTTLSeconds, 60)
+	im.OutboxBatchSize = cmp.Or(im.OutboxBatchSize, 20)
+	im.OutboxLeaseSeconds = cmp.Or(im.OutboxLeaseSeconds, 30)
+	im.OutboxMaxAttempts = cmp.Or(im.OutboxMaxAttempts, 10)
+	im.ReplyLeaseSeconds = cmp.Or(im.ReplyLeaseSeconds, 120)
+	im.ReplyTimeoutSeconds = cmp.Or(im.ReplyTimeoutSeconds, 60)
+
+	faq := &cfg.FAQ
+	faq.TopK = cmp.Or(faq.TopK, 10)
+	faq.SuggestionsLimit = cmp.Or(faq.SuggestionsLimit, 8)
+	faq.HighScore = cmp.Or(faq.HighScore, 3.5)
+	faq.LowScore = cmp.Or(faq.LowScore, 2.5)
 }

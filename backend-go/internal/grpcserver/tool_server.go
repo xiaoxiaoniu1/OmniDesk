@@ -1,21 +1,26 @@
 package grpcserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	toolv1 "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/tool/v1"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/model"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/logger"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/service/agentgov"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/service/ticket"
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
 
-// ToolServer 实现 toolv1.BusinessToolServiceServer，供 Python Agent 在 ReAct 工具执行阶段幂等回调 Go 状态机。
+// ToolServer 将工具请求交给 Go 领域服务，写操作经 agentgov 判定是否允许执行。
 type ToolServer struct {
 	toolv1.UnimplementedBusinessToolServiceServer
 	ticketSvc   *ticket.Service
@@ -23,21 +28,14 @@ type ToolServer struct {
 	handoffPort port.IMHandoffPort
 }
 
-// NewToolServer 构造 Go 业务工具 gRPC 服务端。
 func NewToolServer(ticketSvc *ticket.Service, agentGov *agentgov.Service, handoffPort port.IMHandoffPort) *ToolServer {
-	return &ToolServer{
-		ticketSvc:   ticketSvc,
-		agentGov:    agentGov,
-		handoffPort: handoffPort,
-	}
+	return &ToolServer{ticketSvc: ticketSvc, agentGov: agentGov, handoffPort: handoffPort}
 }
 
-// Register 将 BusinessToolService 注册至指定的 gRPC Server。
 func (s *ToolServer) Register(registrar grpc.ServiceRegistrar) {
 	toolv1.RegisterBusinessToolServiceServer(registrar, s)
 }
 
-// NewGRPCServer 构造并注册好 BusinessToolService 的 *grpc.Server 实例。
 func NewGRPCServer(toolSrv *ToolServer, opts ...grpc.ServerOption) *grpc.Server {
 	srv := grpc.NewServer(opts...)
 	if toolSrv != nil {
@@ -46,399 +44,280 @@ func NewGRPCServer(toolSrv *ToolServer, opts ...grpc.ServerOption) *grpc.Server 
 	return srv
 }
 
-type cachedWorkOrderEnvelope struct {
-	OK          bool                      `json:"ok"`
-	Status      string                    `json:"status"`
-	ErrorCode   string                    `json:"errorCode,omitempty"`
-	Observation string                    `json:"observation"`
-	WorkOrder   *ticket.SummaryItem       `json:"workOrder,omitempty"`
+func (s *ToolServer) begin(ctx context.Context, op *toolv1.ToolOperationContext, in agentgov.BeginOperationInput) (*agentgov.OperationAdmission, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.agentGov == nil || strings.TrimSpace(op.GetOperationId()) == "" {
+		return &agentgov.OperationAdmission{Decision: agentgov.DecisionExecute}, nil
+	}
+	in.OperationID = op.GetOperationId()
+	in.TaskID = op.GetAgentTaskId()
+	in.ConversationID = op.GetConversationId()
+	in.SessionID = op.GetSessionId()
+	in.CustomerID = op.GetCustomerId()
+	in.GenerationID = op.GetGenerationId()
+	in.SourceMessageID = op.GetSourceMessageId()
+	in.StepNo = int(op.GetStepNo())
+	in.ToolName = cmp.Or(strings.TrimSpace(op.GetToolName()), in.ToolName)
+	return s.agentGov.BeginOperation(ctx, in)
 }
 
-type cachedHandoffEnvelope struct {
-	OK          bool   `json:"ok"`
-	Mode        string `json:"mode"`
-	Observation string `json:"observation"`
+// 业务副作用可能已经提交。即使 RPC 被取消，也给终态回写留出有限时间。
+// 回写失败时由对账任务核实，保留本次工具的真实结果。
+func (s *ToolServer) persist(ctx context.Context, id string, write func(context.Context) error) {
+	if id == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := write(ctx); err != nil {
+		logger.L().Error("persist tool operation failed",
+			zap.String("operationDigest", agentgov.DigestHex(id)),
+			zap.String("errorType", fmt.Sprintf("%T", err)),
+		)
+	}
 }
 
-// CreateWorkOrder 执行 8 场景工单创建或 Bug 工单增量更新，并通过 agentgov WAL 实现跨重试幂等与可逆标记。
+const ticketUnavailable = `{"ok":false,"error":"ticket service unavailable"}`
+
+func unavailableWorkOrder() *toolv1.WorkOrderToolResponse {
+	return &toolv1.WorkOrderToolResponse{
+		Status:      "INTERNAL_ERROR",
+		ErrorCode:   "TICKET_SERVICE_UNAVAILABLE",
+		Observation: ticketUnavailable,
+	}
+}
+
 func (s *ToolServer) CreateWorkOrder(ctx context.Context, req *toolv1.CreateWorkOrderToolRequest) (*toolv1.WorkOrderToolResponse, error) {
 	if s.ticketSvc == nil {
-		return &toolv1.WorkOrderToolResponse{
-			Ok:          false,
-			Status:      "INTERNAL_ERROR",
-			ErrorCode:   "TICKET_SERVICE_UNAVAILABLE",
-			Observation: `{"ok":false,"error":"ticket service unavailable"}`,
-		}, nil
+		return unavailableWorkOrder(), nil
 	}
-
-	opCtx := req.GetCtx()
-	payload, parseErr := decodePayloadJSON(req.GetPayloadJson())
-	if parseErr != nil {
+	payload, err := decodePayloadJSON(req.GetPayloadJson())
+	if err != nil {
 		return &toolv1.WorkOrderToolResponse{
-			Ok:          false,
 			Status:      "VALIDATION_ERROR",
 			ErrorCode:   "INVALID_PAYLOAD_JSON",
 			Observation: `{"ok":false,"status":"VALIDATION_ERROR","error_code":"INVALID_PAYLOAD_JSON","message":"payload_json 不是合法的 JSON 对象"}`,
 		}, nil
 	}
 
-	sceneMeta, sceneOK := ticket.ParseScene(req.GetSceneCode())
-	if sceneOK && sceneMeta.Code == ticket.SceneBugGeneral {
-		if _, hasTitle := payload["ticket_title"]; !hasTitle && strings.TrimSpace(req.GetTitleSummary()) != "" {
-			if _, isUpdate := payload["work_order_id"]; !isUpdate {
-				payload["ticket_title"] = strings.TrimSpace(req.GetTitleSummary())
-			}
-		}
-		if _, hasMod := payload["module_name"]; !hasMod && strings.TrimSpace(req.GetModuleName()) != "" {
-			payload["module_name"] = strings.TrimSpace(req.GetModuleName())
-		}
-		if len(req.GetAttachmentIds()) > 0 {
-			if _, hasImg := payload["original_image_list"]; !hasImg {
-				payload["original_image_list"] = req.GetAttachmentIds()
-			}
-		}
+	op := req.GetCtx()
+	in := createOperation(req, payload)
+	id, early, err := s.beginWorkOrder(ctx, op, in)
+	if err != nil || early != nil {
+		return early, err
 	}
-
-	_, isUpdate := payload["work_order_id"]
-	opKind := agentgov.KindWorkOrderCreate
-	sideEffect := agentgov.SideEffectIrreversible
-	businessKey := ""
-	if isUpdate {
-		opKind = agentgov.KindWorkOrderUpdate
-		businessKey = fmt.Sprintf("wo:%v", payload["work_order_id"])
-	} else if sceneOK {
-		if sceneMeta.Code == ticket.SceneBugGeneral {
-			sideEffect = agentgov.SideEffectReversible
-		}
-		gen := strings.TrimSpace(opCtx.GetGenerationId())
-		if gen != "" {
-			businessKey = gen + ":" + string(sceneMeta.Code)
-		} else {
-			businessKey = fmt.Sprintf("%s:%s:%s", opCtx.GetCustomerId(), opCtx.GetSourceMessageId(), sceneMeta.Code)
-		}
-	}
-
-	argSummary := fmt.Sprintf("scene=%s update=%t", strings.TrimSpace(req.GetSceneCode()), isUpdate)
-	argDigest := agentgov.DigestHex(req.GetSceneCode() + "|" + req.GetPayloadJson())
-
-	var opID string
-	if s.agentGov != nil && opCtx != nil && strings.TrimSpace(opCtx.GetOperationId()) != "" {
-		toolName := strings.TrimSpace(opCtx.GetToolName())
-		if toolName == "" {
-			toolName = agentgov.ToolWorkOrderCreate
-		}
-		adm, err := s.agentGov.BeginOperation(ctx, agentgov.BeginOperationInput{
-			OperationID:      opCtx.GetOperationId(),
-			TaskID:           opCtx.GetAgentTaskId(),
-			ConversationID:   opCtx.GetConversationId(),
-			SessionID:        opCtx.GetSessionId(),
-			CustomerID:       opCtx.GetCustomerId(),
-			GenerationID:     opCtx.GetGenerationId(),
-			SourceMessageID:  opCtx.GetSourceMessageId(),
-			StepNo:           int(opCtx.GetStepNo()),
-			ToolName:         toolName,
-			OperationKind:    opKind,
-			SideEffectLevel:  sideEffect,
-			ArgumentsDigest:  argDigest,
-			ArgumentsSummary: argSummary,
-			BusinessKey:      businessKey,
-			Retryable:        false,
-		})
-		if err != nil {
-			return nil, err
-		}
-		if adm.Decision == agentgov.DecisionReplay && adm.Existing != nil {
-			return replayWorkOrderResponse(adm.Existing), nil
-		}
-		if adm.Decision == agentgov.DecisionPendingReconcile {
-			return &toolv1.WorkOrderToolResponse{
-				Ok:          false,
-				Status:      "PENDING_RECONCILE",
-				ErrorCode:   "OPERATION_PENDING_RECONCILE",
-				Observation: `{"ok":false,"status":"PENDING_RECONCILE","message":"同一操作正在执行或待对账核实，请勿重复提交"}`,
-			}, nil
-		}
-		opID = adm.OperationID
-	}
-
-	actor := ticket.ActorContext{
-		CustomerID:      opCtx.GetCustomerId(),
-		ConversationID:  opCtx.GetConversationId(),
-		SessionID:       opCtx.GetSessionId(),
-		GenerationID:    opCtx.GetGenerationId(),
-		SourceMessageID: opCtx.GetSourceMessageId(),
-	}
-	res, err := s.ticketSvc.CreateOrUpdate(ctx, actor, req.GetSceneCode(), payload)
+	res, err := s.ticketSvc.CreateOrUpdate(ctx, actorFor(op), req.GetSceneCode(), payload)
 	if err != nil {
-		if s.agentGov != nil && opID != "" {
-			_ = s.agentGov.MarkOperationUnknown(ctx, opID, "DB_EXECUTION_ERROR", err.Error())
-		}
-		return nil, err
+		return nil, s.executionError(ctx, id, err)
 	}
-
-	obsBytes, _ := json.Marshal(res)
-	obs := string(obsBytes)
-	protoSummary := toProtoSummary(res.WorkOrder)
-	resp := &toolv1.WorkOrderToolResponse{
-		Ok:          res.OK,
-		Status:      res.Status,
-		ErrorCode:   res.ErrorCode,
-		Observation: obs,
-		WorkOrder:   protoSummary,
-	}
-
-	if s.agentGov != nil && opID != "" {
-		cacheStr := encodeWorkOrderEnvelope(res.OK, res.Status, res.ErrorCode, obs, res.WorkOrder)
-		if res.OK {
-			extRef := ""
-			if res.WorkOrder != nil && res.WorkOrder.WorkOrderID > 0 {
-				extRef = strconv.FormatInt(res.WorkOrder.WorkOrderID, 10)
-			}
-			_ = s.agentGov.MarkOperationSuccess(ctx, opID, cacheStr, res.Status, extRef)
-		} else {
-			_ = s.agentGov.MarkOperationFailed(ctx, opID, res.ErrorCode, cacheStr)
-		}
-	}
-	return resp, nil
-}
-
-// CancelWorkOrder 执行客户取消工单工具回调，并通过 agentgov WAL 保证幂等记账。
-func (s *ToolServer) CancelWorkOrder(ctx context.Context, req *toolv1.CancelWorkOrderToolRequest) (*toolv1.WorkOrderToolResponse, error) {
-	if s.ticketSvc == nil {
-		return &toolv1.WorkOrderToolResponse{
-			Ok:          false,
-			Status:      "INTERNAL_ERROR",
-			ErrorCode:   "TICKET_SERVICE_UNAVAILABLE",
-			Observation: `{"ok":false,"error":"ticket service unavailable"}`,
-		}, nil
-	}
-
-	opCtx := req.GetCtx()
-	businessKey := fmt.Sprintf("wo:%d:%s", req.GetWorkOrderId(), strings.TrimSpace(req.GetTicketNo()))
-	argSummary := fmt.Sprintf("workOrderId=%d ticketNo=%s", req.GetWorkOrderId(), strings.TrimSpace(req.GetTicketNo()))
-
-	var opID string
-	if s.agentGov != nil && opCtx != nil && strings.TrimSpace(opCtx.GetOperationId()) != "" {
-		toolName := strings.TrimSpace(opCtx.GetToolName())
-		if toolName == "" {
-			toolName = agentgov.ToolWorkOrderCancel
-		}
-		adm, err := s.agentGov.BeginOperation(ctx, agentgov.BeginOperationInput{
-			OperationID:      opCtx.GetOperationId(),
-			TaskID:           opCtx.GetAgentTaskId(),
-			ConversationID:   opCtx.GetConversationId(),
-			SessionID:        opCtx.GetSessionId(),
-			CustomerID:       opCtx.GetCustomerId(),
-			GenerationID:     opCtx.GetGenerationId(),
-			SourceMessageID:  opCtx.GetSourceMessageId(),
-			StepNo:           int(opCtx.GetStepNo()),
-			ToolName:         toolName,
-			OperationKind:    agentgov.KindWorkOrderCancel,
-			SideEffectLevel:  agentgov.SideEffectIrreversible,
-			ArgumentsDigest:  agentgov.DigestHex(businessKey),
-			ArgumentsSummary: argSummary,
-			BusinessKey:      businessKey,
-			Retryable:        false,
-		})
-		if err != nil {
-			return nil, err
-		}
-		if adm.Decision == agentgov.DecisionReplay && adm.Existing != nil {
-			return replayWorkOrderResponse(adm.Existing), nil
-		}
-		if adm.Decision == agentgov.DecisionPendingReconcile {
-			return &toolv1.WorkOrderToolResponse{
-				Ok:          false,
-				Status:      "PENDING_RECONCILE",
-				ErrorCode:   "OPERATION_PENDING_RECONCILE",
-				Observation: `{"ok":false,"status":"PENDING_RECONCILE","message":"同一取消操作正在执行或待核实"}`,
-			}, nil
-		}
-		opID = adm.OperationID
-	}
-
-	actor := ticket.ActorContext{
-		CustomerID:      opCtx.GetCustomerId(),
-		ConversationID:  opCtx.GetConversationId(),
-		SessionID:       opCtx.GetSessionId(),
-		GenerationID:    opCtx.GetGenerationId(),
-		SourceMessageID: opCtx.GetSourceMessageId(),
-	}
-	res, err := s.ticketSvc.Cancel(ctx, actor, "", req.GetWorkOrderId(), req.GetTicketNo(), req.GetReason())
-	if err != nil {
-		if s.agentGov != nil && opID != "" {
-			_ = s.agentGov.MarkOperationUnknown(ctx, opID, "DB_EXECUTION_ERROR", err.Error())
-		}
-		return nil, err
-	}
-
-	obsBytes, _ := json.Marshal(res)
-	obs := string(obsBytes)
-	resp := &toolv1.WorkOrderToolResponse{
-		Ok:          res.OK,
-		Status:      res.Status,
-		ErrorCode:   res.ErrorCode,
-		Observation: obs,
-		WorkOrder:   toProtoSummary(res.WorkOrder),
-	}
-
-	if s.agentGov != nil && opID != "" {
-		cacheStr := encodeWorkOrderEnvelope(res.OK, res.Status, res.ErrorCode, obs, res.WorkOrder)
-		if res.OK {
-			extRef := ""
-			if res.WorkOrder != nil && res.WorkOrder.WorkOrderID > 0 {
-				extRef = strconv.FormatInt(res.WorkOrder.WorkOrderID, 10)
-			}
-			_ = s.agentGov.MarkOperationSuccess(ctx, opID, cacheStr, res.Status, extRef)
-		} else {
-			_ = s.agentGov.MarkOperationFailed(ctx, opID, res.ErrorCode, cacheStr)
-		}
-	}
-	return resp, nil
-}
-
-// QueryWorkOrders 只读查询客户本人近期脱敏工单状态。
-func (s *ToolServer) QueryWorkOrders(ctx context.Context, req *toolv1.QueryWorkOrdersToolRequest) (*toolv1.QueryWorkOrdersToolResponse, error) {
-	if s.ticketSvc == nil {
-		return &toolv1.QueryWorkOrdersToolResponse{
-			Ok:          false,
-			Observation: `{"ok":false,"error":"ticket service unavailable"}`,
-		}, nil
-	}
-	items, err := s.ticketSvc.QueryCustomerOrders(
-		ctx,
-		req.GetCustomerId(),
-		req.GetDomain(),
-		req.GetSceneCode(),
-		req.GetStatus(),
-		req.GetWorkOrderId(),
-		req.GetTicketNo(),
-		int(req.GetLimit()),
-	)
-	if err != nil {
-		obsBytes, _ := json.Marshal(map[string]any{
-			"ok":      false,
-			"message": err.Error(),
-		})
-		return &toolv1.QueryWorkOrdersToolResponse{
-			Ok:          false,
-			Observation: string(obsBytes),
-		}, nil
-	}
-
-	protoItems := make([]*toolv1.WorkOrderSummaryItem, 0, len(items))
-	for i := range items {
-		protoItems = append(protoItems, toProtoSummary(&items[i]))
-	}
-	obsBytes, _ := json.Marshal(map[string]any{
-		"ok":    true,
-		"total": len(items),
-		"items": items,
+	return s.finishWorkOrder(ctx, id, res, cachedWorkOrderEnvelope{
+		OK: res.OK, Status: res.Status, ErrorCode: res.ErrorCode, WorkOrder: res.WorkOrder,
 	})
-	return &toolv1.QueryWorkOrdersToolResponse{
-		Ok:          true,
-		Observation: string(obsBytes),
-		Items:       protoItems,
-	}, nil
 }
 
-// RequestHumanHandoff 触发客户会话转人工并写入 agentgov WAL 幂等保护。
-func (s *ToolServer) RequestHumanHandoff(ctx context.Context, req *toolv1.HumanHandoffToolRequest) (*toolv1.HumanHandoffToolResponse, error) {
-	if s.handoffPort == nil {
-		return &toolv1.HumanHandoffToolResponse{
-			Ok:          false,
-			Observation: `{"ok":false,"error":"handoff service unavailable"}`,
-		}, nil
-	}
-
-	opCtx := req.GetCtx()
-	var opID string
-	if s.agentGov != nil && opCtx != nil && strings.TrimSpace(opCtx.GetOperationId()) != "" {
-		toolName := strings.TrimSpace(opCtx.GetToolName())
-		if toolName == "" {
-			toolName = agentgov.ToolHumanHandoff
-		}
-		adm, err := s.agentGov.BeginOperation(ctx, agentgov.BeginOperationInput{
-			OperationID:      opCtx.GetOperationId(),
-			TaskID:           opCtx.GetAgentTaskId(),
-			ConversationID:   opCtx.GetConversationId(),
-			SessionID:        opCtx.GetSessionId(),
-			CustomerID:       opCtx.GetCustomerId(),
-			GenerationID:     opCtx.GetGenerationId(),
-			SourceMessageID:  opCtx.GetSourceMessageId(),
-			StepNo:           int(opCtx.GetStepNo()),
-			ToolName:         toolName,
-			OperationKind:    agentgov.KindHumanHandoff,
-			SideEffectLevel:  agentgov.SideEffectIrreversible,
-			ArgumentsDigest:  agentgov.DigestHex(opCtx.GetConversationId() + "|" + req.GetReason()),
-			ArgumentsSummary: "handoff conversation=" + opCtx.GetConversationId(),
-			BusinessKey:      "handoff:" + opCtx.GetConversationId(),
-			Retryable:        false,
-		})
-		if err != nil {
-			return nil, err
-		}
-		if adm.Decision == agentgov.DecisionReplay && adm.Existing != nil {
-			return replayHandoffResponse(adm.Existing), nil
-		}
-		if adm.Decision == agentgov.DecisionPendingReconcile {
-			return &toolv1.HumanHandoffToolResponse{
-				Ok:          false,
-				Observation: `{"ok":false,"status":"PENDING_RECONCILE","message":"转人工请求正在处理中"}`,
-			}, nil
-		}
-		opID = adm.OperationID
-	}
-
-	mode, err := s.handoffPort.TransferToHuman(ctx, opCtx.GetConversationId(), opCtx.GetCustomerId(), req.GetReason())
-	if err != nil {
-		obsBytes, _ := json.Marshal(map[string]any{
-			"ok":      false,
-			"message": err.Error(),
-		})
-		obs := string(obsBytes)
-		if s.agentGov != nil && opID != "" {
-			envBytes, _ := json.Marshal(cachedHandoffEnvelope{OK: false, Mode: "", Observation: obs})
-			_ = s.agentGov.MarkOperationFailed(ctx, opID, "HANDOFF_FAILED", string(envBytes))
-		}
-		return &toolv1.HumanHandoffToolResponse{
-			Ok:          false,
-			Observation: obs,
-		}, nil
-	}
-
-	obsBytes, _ := json.Marshal(map[string]any{
-		"ok":      true,
-		"mode":    mode,
-		"message": "已为客户发起转人工服务",
-	})
-	obs := string(obsBytes)
-	if s.agentGov != nil && opID != "" {
-		envBytes, _ := json.Marshal(cachedHandoffEnvelope{OK: true, Mode: mode, Observation: obs})
-		_ = s.agentGov.MarkOperationSuccess(ctx, opID, string(envBytes), mode, opCtx.GetConversationId())
-	}
-	return &toolv1.HumanHandoffToolResponse{
-		Ok:          true,
-		Mode:        mode,
-		Observation: obs,
-	}, nil
-}
-
+// UseNumber 保留大整数工单号。只接受单个对象，不允许尾随其他 JSON 值。
 func decodePayloadJSON(raw string) (map[string]any, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
 		return make(map[string]any), nil
 	}
-	var out map[string]any
-	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
-	if err := dec.Decode(&out); err != nil || out == nil {
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("payload must be JSON object")
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
+	}
+	if out == nil || dec.InputOffset() != int64(len(raw)) {
+		return nil, errors.New("payload must be a single JSON object")
 	}
 	return out, nil
+}
+
+func createOperation(req *toolv1.CreateWorkOrderToolRequest, payload map[string]any) agentgov.BeginOperationInput {
+	workOrderID, update := payload["work_order_id"]
+	scene, valid := ticket.ParseScene(req.GetSceneCode())
+	if scene.Code == ticket.SceneBugGeneral {
+		fillBugFields(req, payload, update)
+	}
+	in := agentgov.BeginOperationInput{
+		ToolName:         agentgov.ToolWorkOrderCreate,
+		OperationKind:    agentgov.KindWorkOrderCreate,
+		SideEffectLevel:  agentgov.SideEffectIrreversible,
+		ArgumentsDigest:  agentgov.DigestHex(req.GetSceneCode() + "|" + req.GetPayloadJson()),
+		ArgumentsSummary: fmt.Sprintf("scene=%s update=%t", strings.TrimSpace(req.GetSceneCode()), update),
+	}
+	if update {
+		in.OperationKind = agentgov.KindWorkOrderUpdate
+		in.BusinessKey = fmt.Sprintf("wo:%v", workOrderID)
+		return in
+	}
+	if !valid {
+		return in
+	}
+	if scene.Code == ticket.SceneBugGeneral {
+		in.SideEffectLevel = agentgov.SideEffectReversible
+	}
+	op := req.GetCtx()
+	prefix := strings.TrimSpace(op.GetGenerationId())
+	if prefix == "" {
+		prefix = op.GetCustomerId() + ":" + op.GetSourceMessageId()
+	}
+	in.BusinessKey = prefix + ":" + string(scene.Code)
+	return in
+}
+
+// 仅补充缺省字段，增量更新不隐式修改工单标题。
+func fillBugFields(req *toolv1.CreateWorkOrderToolRequest, payload map[string]any, update bool) {
+	title := strings.TrimSpace(req.GetTitleSummary())
+	if _, ok := payload["ticket_title"]; !ok && !update && title != "" {
+		payload["ticket_title"] = title
+	}
+	module := strings.TrimSpace(req.GetModuleName())
+	if _, ok := payload["module_name"]; !ok && module != "" {
+		payload["module_name"] = module
+	}
+	if _, ok := payload["original_image_list"]; !ok && len(req.GetAttachmentIds()) > 0 {
+		payload["original_image_list"] = req.GetAttachmentIds()
+	}
+}
+
+func (s *ToolServer) CancelWorkOrder(ctx context.Context, req *toolv1.CancelWorkOrderToolRequest) (*toolv1.WorkOrderToolResponse, error) {
+	if s.ticketSvc == nil {
+		return unavailableWorkOrder(), nil
+	}
+	op := req.GetCtx()
+	no := strings.TrimSpace(req.GetTicketNo())
+	key := fmt.Sprintf("wo:%d:%s", req.GetWorkOrderId(), no)
+	id, early, err := s.beginWorkOrder(ctx, op, agentgov.BeginOperationInput{
+		ToolName:         agentgov.ToolWorkOrderCancel,
+		OperationKind:    agentgov.KindWorkOrderCancel,
+		SideEffectLevel:  agentgov.SideEffectIrreversible,
+		ArgumentsDigest:  agentgov.DigestHex(key),
+		ArgumentsSummary: fmt.Sprintf("workOrderId=%d ticketNo=%s", req.GetWorkOrderId(), no),
+		BusinessKey:      key,
+	})
+	if err != nil || early != nil {
+		return early, err
+	}
+	res, err := s.ticketSvc.Cancel(ctx, actorFor(op), "", req.GetWorkOrderId(), req.GetTicketNo(), req.GetReason())
+	if err != nil {
+		return nil, s.executionError(ctx, id, err)
+	}
+	return s.finishWorkOrder(ctx, id, res, cachedWorkOrderEnvelope{
+		OK: res.OK, Status: res.Status, ErrorCode: res.ErrorCode, WorkOrder: res.WorkOrder,
+	})
+}
+
+func actorFor(op *toolv1.ToolOperationContext) ticket.ActorContext {
+	return ticket.ActorContext{
+		CustomerID:      op.GetCustomerId(),
+		ConversationID:  op.GetConversationId(),
+		SessionID:       op.GetSessionId(),
+		GenerationID:    op.GetGenerationId(),
+		SourceMessageID: op.GetSourceMessageId(),
+	}
+}
+
+func (s *ToolServer) beginWorkOrder(ctx context.Context, op *toolv1.ToolOperationContext, in agentgov.BeginOperationInput) (string, *toolv1.WorkOrderToolResponse, error) {
+	adm, err := s.begin(ctx, op, in)
+	if err != nil {
+		return "", nil, err
+	}
+	switch adm.Decision {
+	case agentgov.DecisionExecute:
+		return adm.OperationID, nil, nil
+	case agentgov.DecisionReplay:
+		return "", replayWorkOrderResponse(adm.Existing), nil
+	default:
+		obs := `{"ok":false,"status":"PENDING_RECONCILE","message":"同一操作正在执行或待对账核实，请勿重复提交"}`
+		if in.OperationKind == agentgov.KindWorkOrderCancel {
+			obs = `{"ok":false,"status":"PENDING_RECONCILE","message":"同一取消操作正在执行或待核实"}`
+		}
+		return "", &toolv1.WorkOrderToolResponse{Status: "PENDING_RECONCILE", ErrorCode: "OPERATION_PENDING_RECONCILE", Observation: obs}, nil
+	}
+}
+
+func (s *ToolServer) executionError(ctx context.Context, id string, err error) error {
+	s.persist(ctx, id, func(ctx context.Context) error {
+		return s.agentGov.MarkOperationUnknown(ctx, id, "DB_EXECUTION_ERROR", err.Error())
+	})
+	return err
+}
+
+type cachedWorkOrderEnvelope struct {
+	OK          bool                `json:"ok"`
+	Status      string              `json:"status"`
+	ErrorCode   string              `json:"errorCode,omitempty"`
+	Observation string              `json:"observation"`
+	WorkOrder   *ticket.SummaryItem `json:"workOrder,omitempty"`
+}
+
+func (e cachedWorkOrderEnvelope) response() *toolv1.WorkOrderToolResponse {
+	return &toolv1.WorkOrderToolResponse{
+		Ok:          e.OK,
+		Status:      e.Status,
+		ErrorCode:   e.ErrorCode,
+		Observation: e.Observation,
+		WorkOrder:   toProtoSummary(e.WorkOrder),
+	}
+}
+
+func (s *ToolServer) finishWorkOrder(ctx context.Context, id string, result any, env cachedWorkOrderEnvelope) (*toolv1.WorkOrderToolResponse, error) {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return nil, fmt.Errorf("encode work order result: %w", err)
+	}
+	env.Observation = string(raw)
+	s.persist(ctx, id, func(ctx context.Context) error {
+		cache, err := json.Marshal(env)
+		if err != nil {
+			return err
+		}
+		if !env.OK {
+			return s.agentGov.MarkOperationFailed(ctx, id, env.ErrorCode, string(cache))
+		}
+		ref := ""
+		if env.WorkOrder != nil && env.WorkOrder.WorkOrderID > 0 {
+			ref = strconv.FormatInt(env.WorkOrder.WorkOrderID, 10)
+		}
+		return s.agentGov.MarkOperationSuccess(ctx, id, string(cache), env.Status, ref)
+	})
+	return env.response(), nil
+}
+
+func replayWorkOrderResponse(existing *model.AgentOperation) *toolv1.WorkOrderToolResponse {
+	var env cachedWorkOrderEnvelope
+	if json.Unmarshal([]byte(existing.ResultObservation), &env) != nil || env.Observation == "" {
+		env = cachedWorkOrderEnvelope{
+			OK:          existing.Status == agentgov.OpSuccess,
+			Status:      existing.ResultStatus,
+			ErrorCode:   existing.ErrorCode,
+			Observation: existing.ResultObservation,
+		}
+	}
+	return env.response()
+}
+
+func (s *ToolServer) QueryWorkOrders(ctx context.Context, req *toolv1.QueryWorkOrdersToolRequest) (*toolv1.QueryWorkOrdersToolResponse, error) {
+	if s.ticketSvc == nil {
+		return &toolv1.QueryWorkOrdersToolResponse{Observation: ticketUnavailable}, nil
+	}
+	items, err := s.ticketSvc.QueryCustomerOrders(ctx, req.GetCustomerId(), req.GetDomain(), req.GetSceneCode(),
+		req.GetStatus(), req.GetWorkOrderId(), req.GetTicketNo(), int(req.GetLimit()))
+	if err != nil {
+		return &toolv1.QueryWorkOrdersToolResponse{Observation: failureObservation(err)}, nil
+	}
+	raw, err := json.Marshal(map[string]any{"ok": true, "items": items, "total": len(items)})
+	if err != nil {
+		return nil, fmt.Errorf("encode work order list: %w", err)
+	}
+	resp := &toolv1.QueryWorkOrdersToolResponse{Ok: true, Observation: string(raw), Items: make([]*toolv1.WorkOrderSummaryItem, len(items))}
+	for i := range items {
+		resp.Items[i] = toProtoSummary(&items[i])
+	}
+	return resp, nil
 }
 
 func toProtoSummary(item *ticket.SummaryItem) *toolv1.WorkOrderSummaryItem {
@@ -460,48 +339,76 @@ func toProtoSummary(item *ticket.SummaryItem) *toolv1.WorkOrderSummaryItem {
 	}
 }
 
-func encodeWorkOrderEnvelope(ok bool, status, errCode, obs string, wo *ticket.SummaryItem) string {
-	b, _ := json.Marshal(cachedWorkOrderEnvelope{
-		OK:          ok,
-		Status:      status,
-		ErrorCode:   errCode,
-		Observation: obs,
-		WorkOrder:   wo,
-	})
-	return string(b)
+func failureObservation(err error) string {
+	raw, _ := json.Marshal(map[string]any{"ok": false, "message": err.Error()})
+	return string(raw)
 }
 
-func replayWorkOrderResponse(existing *model.AgentOperation) *toolv1.WorkOrderToolResponse {
-	var env cachedWorkOrderEnvelope
-	if existing.ResultObservation != "" && json.Unmarshal([]byte(existing.ResultObservation), &env) == nil && env.Observation != "" {
-		return &toolv1.WorkOrderToolResponse{
-			Ok:          env.OK,
-			Status:      env.Status,
-			ErrorCode:   env.ErrorCode,
-			Observation: env.Observation,
-			WorkOrder:   toProtoSummary(env.WorkOrder),
+type cachedHandoffEnvelope struct {
+	OK          bool   `json:"ok"`
+	Mode        string `json:"mode"`
+	Observation string `json:"observation"`
+}
+
+func (e cachedHandoffEnvelope) response() *toolv1.HumanHandoffToolResponse {
+	return &toolv1.HumanHandoffToolResponse{Ok: e.OK, Mode: e.Mode, Observation: e.Observation}
+}
+
+func (s *ToolServer) RequestHumanHandoff(ctx context.Context, req *toolv1.HumanHandoffToolRequest) (*toolv1.HumanHandoffToolResponse, error) {
+	if s.handoffPort == nil {
+		return &toolv1.HumanHandoffToolResponse{Observation: `{"ok":false,"error":"handoff service unavailable"}`}, nil
+	}
+	op := req.GetCtx()
+	conv := op.GetConversationId()
+	adm, err := s.begin(ctx, op, agentgov.BeginOperationInput{
+		ToolName:         agentgov.ToolHumanHandoff,
+		OperationKind:    agentgov.KindHumanHandoff,
+		SideEffectLevel:  agentgov.SideEffectIrreversible,
+		ArgumentsDigest:  agentgov.DigestHex(conv + "|" + req.GetReason()),
+		ArgumentsSummary: "handoff conversation=" + conv,
+		BusinessKey:      "handoff:" + conv,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if adm.Decision == agentgov.DecisionReplay {
+		return replayHandoffResponse(adm.Existing), nil
+	}
+	if adm.Decision != agentgov.DecisionExecute {
+		return &toolv1.HumanHandoffToolResponse{Observation: `{"ok":false,"status":"PENDING_RECONCILE","message":"转人工请求正在处理中"}`}, nil
+	}
+
+	mode, err := s.handoffPort.TransferToHuman(ctx, conv, op.GetCustomerId(), req.GetReason())
+	// 取消发生在执行期间时，交给对账任务确认是否已转人工。
+	interrupted := err != nil && ctx.Err() != nil
+	var env cachedHandoffEnvelope
+	if err != nil {
+		env.Observation = failureObservation(err)
+	} else {
+		raw, _ := json.Marshal(map[string]any{"ok": true, "mode": mode, "message": "已为客户发起转人工服务"})
+		env = cachedHandoffEnvelope{OK: true, Mode: mode, Observation: string(raw)}
+	}
+	id := adm.OperationID
+	s.persist(ctx, id, func(ctx context.Context) error {
+		cache, err := json.Marshal(env)
+		if err != nil {
+			return err
 		}
-	}
-	return &toolv1.WorkOrderToolResponse{
-		Ok:          existing.Status == agentgov.OpSuccess,
-		Status:      existing.ResultStatus,
-		ErrorCode:   existing.ErrorCode,
-		Observation: existing.ResultObservation,
-	}
+		if interrupted {
+			return s.agentGov.MarkOperationUnknown(ctx, id, "HANDOFF_FAILED", env.Observation)
+		}
+		if !env.OK {
+			return s.agentGov.MarkOperationFailed(ctx, id, "HANDOFF_FAILED", string(cache))
+		}
+		return s.agentGov.MarkOperationSuccess(ctx, id, string(cache), mode, conv)
+	})
+	return env.response(), nil
 }
 
 func replayHandoffResponse(existing *model.AgentOperation) *toolv1.HumanHandoffToolResponse {
 	var env cachedHandoffEnvelope
-	if existing.ResultObservation != "" && json.Unmarshal([]byte(existing.ResultObservation), &env) == nil && env.Observation != "" {
-		return &toolv1.HumanHandoffToolResponse{
-			Ok:          env.OK,
-			Mode:        env.Mode,
-			Observation: env.Observation,
-		}
+	if json.Unmarshal([]byte(existing.ResultObservation), &env) != nil || env.Observation == "" {
+		env = cachedHandoffEnvelope{OK: existing.Status == agentgov.OpSuccess, Mode: existing.ResultStatus, Observation: existing.ResultObservation}
 	}
-	return &toolv1.HumanHandoffToolResponse{
-		Ok:          existing.Status == agentgov.OpSuccess,
-		Mode:        existing.ResultStatus,
-		Observation: existing.ResultObservation,
-	}
+	return env.response()
 }

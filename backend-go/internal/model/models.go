@@ -2,10 +2,7 @@ package model
 
 import "time"
 
-// 本文件定义与 devops/mysql/sql/final.sql 中全部 31 张业务表严格一一对应的 GORM 模型。
-// 注意：带唯一索引的可空列（如 client_msg_id、source_generation_id、source_faq_id）必须用指针 *string，
-// 确保无值时写入数据库 NULL 而非空字符串，避免唯一键冲突。
-
+// 可空唯一键使用指针，缺省值写入 SQL NULL。
 type AdminUser struct {
 	ID            int64      `gorm:"column:id;primaryKey;autoIncrement"`
 	UserID        string     `gorm:"column:user_id;size:32;uniqueIndex"`
@@ -297,7 +294,7 @@ type SystemPromptVersion struct {
 	Name       string    `gorm:"column:name;size:128"`
 	Content    string    `gorm:"column:content"`
 	Enabled    int8      `gorm:"column:enabled"`
-	ActiveType *string   `gorm:"column:active_type;->"` // MySQL GENERATED ALWAYS STORED 列，仅读取不写入
+	ActiveType *string   `gorm:"column:active_type;->"` // MySQL 生成列，只读
 	CreatedBy  string    `gorm:"column:created_by;size:32"`
 	CreatedAt  time.Time `gorm:"column:created_at"`
 }
@@ -562,39 +559,49 @@ type AgentOperation struct {
 
 func (AgentOperation) TableName() string { return "agent_operation" }
 
-// AllModels 返回全部 31 张表的模型切片，便于单元测试在内存 SQLite 中一键 AutoMigrate。
+// 注册时要求显式声明表名，避免 GORM 按类型名推导复数表名。
+func newTable[T interface{ TableName() string }]() *T { return new(T) }
+
+// AllModels 每次返回独立的零值模型，供测试库建表。
 func AllModels() []any {
 	return []any{
-		&AdminUser{},
-		&CustomerUser{},
-		&IMConversation{},
-		&IMSession{},
-		&IMConversationMember{},
-		&IMMessage{},
-		&IMStaffNote{},
-		&IMDialogConfig{},
-		&IMWelcomeConfig{},
-		&IMOutbox{},
-		&IMAssignTask{},
-		&IMStaffProfile{},
-		&IMAttachment{},
-		&FAQItem{},
-		&FAQVariant{},
-		&FAQIndexState{},
-		&FAQQueryLog{},
-		&FAQFeedback{},
-		&SystemPrompt{},
-		&SystemPromptVersion{},
-		&RagEvalDataset{},
-		&RagEvalCase{},
-		&RagEvalRun{},
-		&RagEvalResult{},
-		&RagEvalTrace{},
-		&ScheduleTask{},
-		&ScheduleTaskLog{},
-		&WorkOrder{},
-		&WorkOrderEvent{},
-		&AgentTask{},
-		&AgentOperation{},
+		newTable[AdminUser](),
+		newTable[CustomerUser](),
+
+		newTable[IMConversation](),
+		newTable[IMSession](),
+		newTable[IMConversationMember](),
+		newTable[IMMessage](),
+		newTable[IMStaffNote](),
+		newTable[IMDialogConfig](),
+		newTable[IMWelcomeConfig](),
+		newTable[IMOutbox](),
+		newTable[IMAssignTask](),
+		newTable[IMStaffProfile](),
+		newTable[IMAttachment](),
+
+		newTable[FAQItem](),
+		newTable[FAQVariant](),
+		newTable[FAQIndexState](),
+		newTable[FAQQueryLog](),
+		newTable[FAQFeedback](),
+
+		newTable[SystemPrompt](),
+		newTable[SystemPromptVersion](),
+
+		newTable[RagEvalDataset](),
+		newTable[RagEvalCase](),
+		newTable[RagEvalRun](),
+		newTable[RagEvalResult](),
+		newTable[RagEvalTrace](),
+
+		newTable[ScheduleTask](),
+		newTable[ScheduleTaskLog](),
+
+		newTable[WorkOrder](),
+		newTable[WorkOrderEvent](),
+
+		newTable[AgentTask](),
+		newTable[AgentOperation](),
 	}
 }

@@ -28,22 +28,13 @@ func Fail(c *gin.Context, err error) {
 		OK(c, nil)
 		return
 	}
-	var bizErr *errcode.BizError
-	if errors.As(err, &bizErr) {
-		status := bizErr.HTTPStatus
-		if status == 0 {
-			status = http.StatusOK
-		}
-		c.JSON(status, Body{
-			Code: bizErr.Code,
-			Msg:  bizErr.Msg,
-			Data: nil,
-		})
-		return
+	var biz *errcode.BizError
+	if !errors.As(err, &biz) || biz == nil || biz.Code == "" {
+		biz = errcode.Internal("")
 	}
-	c.JSON(http.StatusOK, Body{
-		Code: errcode.CodeUnError,
-		Msg:  "系统繁忙，请稍后重试",
-		Data: nil,
-	})
+	status := biz.HTTPStatus
+	if status < 100 || status > 599 || biz.Code == errcode.CodeUnauthorized || biz.Code == errcode.CodeForbidden {
+		status = errcode.New(biz.Code, biz.Msg).HTTPStatus
+	}
+	c.JSON(status, Body{Code: biz.Code, Msg: biz.Msg})
 }

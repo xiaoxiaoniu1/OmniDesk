@@ -6,7 +6,7 @@ import (
 	aiv1 "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/ai/v1"
 )
 
-// ActorType 标识连接或操作者角色。
+// 连接和事件投递共用的角色标识。
 const (
 	ActorCustomer = "CUSTOMER"
 	ActorStaff    = "STAFF"
@@ -64,18 +64,18 @@ type RealtimePort interface {
 	OnlineStaffIDs(ctx context.Context) []string
 }
 
-// OutboxPublisher 事务提交后即时唤醒 Outbox -> Kafka / 本地投递协程。
+// OutboxPublisher 在事务提交后唤醒投递协程，事件以数据库记录为准。
 type OutboxPublisher interface {
 	Notify(eventIDs ...string)
 }
 
-// FAQMatchDecision 表示客户提问在 Go 进程内 FAQ 引擎的匹配决策。
+// FAQMatchDecision 区分直接命中和仅供后续检索参考的候选项。
 type FAQMatchDecision struct {
-	DirectHit       bool
-	MatchedFAQ      *FAQItemDetail
-	MatchType       string // EXACT, CACHE, BM25, SEMANTIC, MISS
-	Score           float64
-	Confidence      float64
+	DirectHit        bool
+	MatchedFAQ       *FAQItemDetail
+	MatchType        string // EXACT, CACHE, BM25, SEMANTIC, MISS
+	Score            float64
+	Confidence       float64
 	BridgeCandidates []*aiv1.FaqBridgeCandidate
 }
 
@@ -117,38 +117,39 @@ type EvalTraceRecorder interface {
 }
 
 type EvalTraceInput struct {
-	ConversationID    string
-	SessionID         string
-	UserMessageID     string
-	AIMessageID       string
-	UserQuestion      string
-	Channel           string
-	MatchedFAQID      string
-	FAQMatchType      string
-	FAQBridged        bool
-	AnswerText        string
-	AnswerStatus      string
-	PromptRevisions   map[string]string
-	ElapsedMs         int64
-	ProtoTrace        *aiv1.TraceSnapshot
+	ConversationID  string
+	SessionID       string
+	UserMessageID   string
+	AIMessageID     string
+	UserQuestion    string
+	Channel         string
+	MatchedFAQID    string
+	FAQMatchType    string
+	FAQBridged      bool
+	AnswerText      string
+	AnswerStatus    string
+	PromptRevisions map[string]string
+	ElapsedMs       int64
+	ProtoTrace      *aiv1.TraceSnapshot
 }
 
-// AiEnginePort 屏蔽底层 AI 引擎实现细节：
-// - 当前路线 A 注入 adapter/pygrpc（通过 gRPC 调用 Python LangGraph + PGVector + RAGAS）；
-// - 未来路线 B 可直接注入原生 Go（如 Eino + pgvector-go）实现而无需改动任何网关或业务代码。
+// AiEnginePort 由调用方控制请求期限，流式事件和知识库数据沿用 protobuf 契约。
 type AiEnginePort interface {
 	Health(ctx context.Context) (*aiv1.HealthResponse, error)
+	// StreamAgentReply 按接收顺序调用 onEvent。回调返回错误时中止流并返回该错误。
 	StreamAgentReply(ctx context.Context, req *aiv1.AgentReplyRequest, onEvent func(*aiv1.AgentReplyEvent) error) error
+
 	ListKnowledgeDocuments(ctx context.Context, req *aiv1.ListKnowledgeDocumentsRequest) (*aiv1.ListKnowledgeDocumentsResponse, error)
 	GetKnowledgeDocument(ctx context.Context, key string) (*aiv1.KnowledgeDocumentDetail, error)
 	SaveKnowledgeDocument(ctx context.Context, req *aiv1.SaveKnowledgeDocumentRequest) (*aiv1.KnowledgeDocumentDetail, error)
 	TriggerKnowledgeRefresh(ctx context.Context, key string, forceFull bool) (*aiv1.KnowledgeRefreshStatus, error)
 	GetKnowledgeRefreshStatus(ctx context.Context) (*aiv1.KnowledgeRefreshStatus, error)
 	SearchKnowledge(ctx context.Context, req *aiv1.SearchKnowledgeRequest) (*aiv1.SearchKnowledgeResponse, error)
+
 	ScoreRagBatch(ctx context.Context, req *aiv1.ScoreRagBatchRequest) (*aiv1.ScoreRagBatchResponse, error)
 }
 
-// ScheduleHandler 定义可被动态定时任务系统统一注册和管理的内置任务脚本。
+// ScheduleHandler 通过 ScriptCode 标识由调度器管理的内置任务。
 type ScheduleHandler interface {
 	ScriptCode() string
 	DisplayName() string

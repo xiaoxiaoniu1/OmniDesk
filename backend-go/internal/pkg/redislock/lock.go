@@ -3,6 +3,7 @@ package redislock
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -12,248 +13,196 @@ import (
 )
 
 var (
-	// ErrNotAcquired 表示在等待窗口内未能抢到分布式锁。
 	ErrNotAcquired = errors.New("redislock: lock not acquired")
-	// ErrNotOwner 表示当前句柄已失去锁归属权（超时或被驱逐）。
-	ErrNotOwner = errors.New("redislock: lock not owned by caller")
-	// ErrReleased 表示当前锁句柄已显式释放。
-	ErrReleased = errors.New("redislock: lease already released")
-	// ErrInvalidArgs 表示加锁参数不合法。
+	ErrNotOwner    = errors.New("redislock: lock not owned by caller")
+	ErrReleased    = errors.New("redislock: lease already released")
 	ErrInvalidArgs = errors.New("redislock: invalid lock arguments")
 )
 
-// Options 配置分布式锁的等待时间、单次租期与 Watchdog 自动续期开关。
+// Options 配置等待窗口和租期。Wait 为零时只尝试一次。
 type Options struct {
-	// Wait 为抢锁最大等待时长；<= 0 表示立即返回（非阻塞 TryLock）。
-	Wait time.Duration
-	// Lease 为单次 Redis 过期保护时间（实例宕机或断网后的最大自动释放窗口）。
-	Lease time.Duration
-	// Watchdog 开启后在后台按 Lease/3 周期自动续期，续期失败时主动关闭 Lease.Lost() 通道。
-	Watchdog bool
-	// RetryInterval 为阻塞等待抢锁时的轮询退避间隔，默认 25ms。
-	RetryInterval time.Duration
+	Wait          time.Duration
+	Lease         time.Duration // 单次租期，最短 10 毫秒。
+	Watchdog      bool          // 自动续期，丢失归属时关闭 Lost 通道。
+	RetryInterval time.Duration // 默认 25 毫秒。
 }
 
-// Pure-String Lua scripts: value format is "<owner>|<reentrant_count>".
+// 四个脚本共用同一段解析逻辑。只有当前持有者能修改合法的 <owner>|<count> 字符串。
+const readLock = `
+local value = redis.call("GET", KEYS[1])
+local owner, count = string.match(value or "", "^([^|]+)|([1-9]%d*)$")
+`
+
 var (
-	acquireScript = redis.NewScript(`
-local current = redis.call("GET", KEYS[1])
-if not current then
-	redis.call("SET", KEYS[1], ARGV[1] .. "|1", "PX", ARGV[2])
-	return 1
-end
-local sep = string.find(current, "|", 1, true)
-if sep then
-	local owner = string.sub(current, 1, sep - 1)
-	if owner == ARGV[1] then
-		local count = tonumber(string.sub(current, sep + 1)) or 1
-		redis.call("SET", KEYS[1], ARGV[1] .. "|" .. tostring(count + 1), "PX", ARGV[2])
-		return 1
-	end
-end
-return 0
+	acquireScript = redis.NewScript(readLock + `
+if value and owner ~= ARGV[1] then return 0 end
+local nextCount = (tonumber(count) or 0) + 1
+redis.call("SET", KEYS[1], ARGV[1] .. "|" .. nextCount, "PX", ARGV[2])
+return 1
 `)
-
-	renewScript = redis.NewScript(`
-local current = redis.call("GET", KEYS[1])
-if not current then
-	return 0
-end
-local sep = string.find(current, "|", 1, true)
-if sep and string.sub(current, 1, sep - 1) == ARGV[1] then
-	return redis.call("PEXPIRE", KEYS[1], ARGV[2])
-end
-return 0
+	renewScript = redis.NewScript(readLock + `
+if owner ~= ARGV[1] then return 0 end
+return redis.call("PEXPIRE", KEYS[1], ARGV[2])
 `)
-
-	heldScript = redis.NewScript(`
-local current = redis.call("GET", KEYS[1])
-if not current then
-	return 0
-end
-local sep = string.find(current, "|", 1, true)
-if sep and string.sub(current, 1, sep - 1) == ARGV[1] and redis.call("PTTL", KEYS[1]) > 0 then
-	return 1
-end
-return 0
+	heldScript = redis.NewScript(readLock + `
+if owner ~= ARGV[1] or redis.call("PTTL", KEYS[1]) <= 0 then return 0 end
+return 1
 `)
-
-	releaseScript = redis.NewScript(`
-local current = redis.call("GET", KEYS[1])
-if not current then
-	return -1
+	releaseScript = redis.NewScript(readLock + `
+if owner ~= ARGV[1] then return -1 end
+local remaining = tonumber(count) - 1
+if remaining == 0 then
+    redis.call("DEL", KEYS[1])
+else
+    redis.call("SET", KEYS[1], owner .. "|" .. remaining, "PX", ARGV[2])
 end
-local sep = string.find(current, "|", 1, true)
-if not sep or string.sub(current, 1, sep - 1) ~= ARGV[1] then
-	return -1
-end
-local count = (tonumber(string.sub(current, sep + 1)) or 1) - 1
-if count > 0 then
-	redis.call("SET", KEYS[1], ARGV[1] .. "|" .. tostring(count), "PX", ARGV[2])
-	return count
-end
-redis.call("DEL", KEYS[1])
-return 0
+return remaining
 `)
 )
 
-// Manager 封装基于纯字符串值与原子 Lua 脚本的 Redis 分布式锁管理器。
 type Manager struct {
 	client redis.Scripter
 }
 
-// New 创建分布式锁管理器；当 client 为 nil 时可用于无 Redis 本地降级模式。
+// New 在未配置 Redis 时使用本地空租约。
 func New(client redis.Scripter) *Manager {
+	if c, ok := client.(*redis.Client); ok && c == nil {
+		client = nil
+	}
 	return &Manager{client: client}
 }
 
-// NewOwner 生成不含竖线分隔符的随机唯一锁持有者标识。
-func NewOwner() string {
-	return ids.NewID()
-}
+func NewOwner() string { return ids.NewID() }
 
-// Lease 表示一次成功获取的分布式锁租约句柄。
-// 若开启 Watchdog，后台续期协程会在失去锁归属权时自动关闭 Lost() 通道，供业务侧 select 即时中止慢任务。
+// Lease 表示一次加锁，重入产生的每个句柄都需单独释放。
 type Lease struct {
-	manager  *Manager
-	key      string
-	owner    string
-	ttl      time.Duration
-	noop     bool
+	client redis.Scripter
+	key    string
+	owner  string
+	ttl    time.Duration
+
 	mu       sync.Mutex
 	released bool
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	stop     context.CancelCauseFunc
+	done     chan struct{}
 	lostCh   chan struct{}
 	lostOnce sync.Once
 }
 
-// Key 返回锁对应的 Redis 键名。
-func (l *Lease) Key() string { return l.key }
-
-// Owner 返回锁持有者标识。
+func (l *Lease) Key() string   { return l.key }
 func (l *Lease) Owner() string { return l.owner }
 
-// Lost 返回锁归属权丢失通知通道；当 Watchdog 续期失败或校验发现锁丢失时该通道会被关闭。
+// Lost 在续期失败、上游取消或归属校验失败时关闭。正常释放不会触发通知。
 func (l *Lease) Lost() <-chan struct{} { return l.lostCh }
 
 func (l *Lease) markLost() {
 	l.lostOnce.Do(func() {
 		close(l.lostCh)
+		if l.stop != nil {
+			l.stop(ErrNotOwner)
+		}
 	})
 }
 
-// AcquireNoop 返回本地无 Redis 环境下的空操作租约句柄（保持业务代码调用路径一致）。
 func AcquireNoop(key, owner string) *Lease {
-	done := make(chan struct{})
-	close(done)
-	return &Lease{
-		key:    key,
-		owner:  owner,
-		noop:   true,
-		stopCh: make(chan struct{}),
-		doneCh: done,
-		lostCh: make(chan struct{}),
-	}
+	return &Lease{key: key, owner: owner, lostCh: make(chan struct{})}
 }
 
-// Acquire 尝试获取指定 key 的分布式锁；若设置了 Options.Wait > 0，则在超时或 ctx 取消前按退避周期重试。
+// Acquire 仅对抢锁阶段施加 Wait 超时，续期跟随调用方的原始上下文。
 func (m *Manager) Acquire(ctx context.Context, key, owner string, opts Options) (*Lease, error) {
-	key = strings.TrimSpace(key)
-	owner = strings.TrimSpace(owner)
+	key, owner = strings.TrimSpace(key), strings.TrimSpace(owner)
 	if key == "" || owner == "" || strings.Contains(owner, "|") || opts.Lease < 10*time.Millisecond || opts.Wait < 0 {
 		return nil, ErrInvalidArgs
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if m == nil || m.client == nil {
 		return AcquireNoop(key, owner), nil
 	}
-
-	retryInterval := opts.RetryInterval
-	if retryInterval <= 0 {
-		retryInterval = 25 * time.Millisecond
+	if err := m.acquire(ctx, key, owner, opts); err != nil {
+		return nil, err
 	}
-	leaseMs := opts.Lease.Milliseconds()
-	deadline := time.Now().Add(opts.Wait)
 
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		res, err := acquireScript.Run(ctx, m.client, []string{key}, owner, leaseMs).Int64()
+	l := &Lease{client: m.client, key: key, owner: owner, ttl: opts.Lease, lostCh: make(chan struct{})}
+	if opts.Watchdog {
+		watchCtx, stop := context.WithCancelCause(ctx)
+		l.stop = stop
+		l.done = make(chan struct{})
+		go l.watch(watchCtx)
+	}
+	return l, nil
+}
+
+func (m *Manager) acquire(parent context.Context, key, owner string, opts Options) error {
+	ctx := parent
+	if opts.Wait > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, opts.Wait)
+		defer cancel()
+	}
+	interval := opts.RetryInterval
+	if interval <= 0 {
+		interval = 25 * time.Millisecond
+	}
+	var retry *time.Timer
+	for ctx.Err() == nil {
+		ok, err := acquireScript.Run(ctx, m.client, []string{key}, owner, opts.Lease.Milliseconds()).Int64()
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				break
 			}
-			return nil, err
+			return fmt.Errorf("redislock: acquire: %w", err)
 		}
-		if res == 1 {
-			lease := &Lease{
-				manager: m,
-				key:     key,
-				owner:   owner,
-				ttl:     opts.Lease,
-				stopCh:  make(chan struct{}),
-				doneCh:  make(chan struct{}),
-				lostCh:  make(chan struct{}),
-			}
-			if opts.Watchdog {
-				go lease.watch(ctx)
-			} else {
-				close(lease.doneCh)
-			}
-			return lease, nil
+		if ok == 1 {
+			return nil
 		}
-
-		remaining := time.Until(deadline)
-		if opts.Wait <= 0 || remaining <= 0 {
-			return nil, ErrNotAcquired
+		if opts.Wait == 0 {
+			return ErrNotAcquired
 		}
-		sleepDur := retryInterval
-		if remaining < sleepDur {
-			sleepDur = remaining
+		if retry == nil {
+			retry = time.NewTimer(interval)
+			defer retry.Stop()
+		} else {
+			retry.Reset(interval)
 		}
-		timer := time.NewTimer(sleepDur)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
+		case <-retry.C:
 		}
 	}
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	return ErrNotAcquired
 }
 
-func (l *Lease) watch(parentCtx context.Context) {
-	defer close(l.doneCh)
-	interval := l.ttl / 3
-	if interval < 5*time.Millisecond {
-		interval = 5 * time.Millisecond
-	}
+func (l *Lease) watch(ctx context.Context) {
+	defer close(l.done)
+	interval := max(l.ttl/3, 5*time.Millisecond)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-
-	leaseMs := l.ttl.Milliseconds()
 	for {
 		select {
-		case <-l.stopCh:
-			return
-		case <-parentCtx.Done():
-			l.markLost()
-			return
+		case <-ctx.Done():
 		case <-ticker.C:
-			callCtx, cancel := context.WithTimeout(parentCtx, max(interval, 50*time.Millisecond))
-			ok, err := renewScript.Run(callCtx, l.manager.client, []string{l.key}, l.owner, leaseMs).Int64()
+			call, cancel := context.WithTimeout(ctx, interval)
+			ok, err := renewScript.Run(call, l.client, []string{l.key}, l.owner, l.ttl.Milliseconds()).Int64()
 			cancel()
-			if err != nil || ok != 1 {
-				l.markLost()
-				return
+			if err == nil && ok == 1 {
+				continue
 			}
 		}
+		if !errors.Is(context.Cause(ctx), ErrReleased) {
+			l.markLost()
+		}
+		return
 	}
 }
 
-// Held 在执行关键副作用前向 Redis 原子核验当前 owner 是否仍持有锁且剩余 PTTL > 0。
+// Held 在执行副作用前原子核验持有者和剩余租期。
 func (l *Lease) Held(ctx context.Context) error {
-	if l == nil {
+	if l == nil || l.lostCh == nil {
 		return ErrNotOwner
 	}
 	l.mu.Lock()
@@ -261,7 +210,7 @@ func (l *Lease) Held(ctx context.Context) error {
 	if l.released {
 		return ErrReleased
 	}
-	if l.noop {
+	if l.client == nil {
 		return nil
 	}
 	select {
@@ -269,18 +218,24 @@ func (l *Lease) Held(ctx context.Context) error {
 		return ErrNotOwner
 	default:
 	}
-	ok, err := heldScript.Run(ctx, l.manager.client, []string{l.key}, l.owner).Int64()
+	ok, err := heldScript.Run(ctx, l.client, []string{l.key}, l.owner).Int64()
 	if err != nil || ok != 1 {
 		l.markLost()
+		if err != nil {
+			return errors.Join(ErrNotOwner, err)
+		}
 		return ErrNotOwner
 	}
 	return nil
 }
 
-// Release 先同步终止 Watchdog 续期协程，再通过原子 Lua 脚本核对 owner 后扣减重入计数或删除锁键。
+// Release 先终止续期，再按持有者扣减重入计数。即使上游已取消，仍可传入独立上下文释放锁。
 func (l *Lease) Release(ctx context.Context) error {
 	if l == nil {
 		return nil
+	}
+	if l.lostCh == nil {
+		return ErrNotOwner
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -288,10 +243,7 @@ func (l *Lease) Release(ctx context.Context) error {
 		return ErrReleased
 	}
 	l.released = true
-	close(l.stopCh)
-	<-l.doneCh
-
-	if l.noop {
+	if l.client == nil {
 		return nil
 	}
 	if ctx == nil {
@@ -299,11 +251,19 @@ func (l *Lease) Release(ctx context.Context) error {
 		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 	}
-	res, err := releaseScript.Run(ctx, l.manager.client, []string{l.key}, l.owner, l.ttl.Milliseconds()).Int64()
-	if err != nil {
-		return err
+	if l.stop != nil {
+		l.stop(ErrReleased)
+		select {
+		case <-l.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	if res < 0 {
+	remaining, err := releaseScript.Run(ctx, l.client, []string{l.key}, l.owner, l.ttl.Milliseconds()).Int64()
+	if err != nil {
+		return fmt.Errorf("redislock: release: %w", err)
+	}
+	if remaining < 0 {
 		l.markLost()
 		return ErrNotOwner
 	}

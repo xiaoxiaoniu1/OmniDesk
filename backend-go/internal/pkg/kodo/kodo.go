@@ -1,55 +1,54 @@
 package kodo
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/config"
 )
 
-// Signer 封装七牛云 Kodo 直传上传凭证与私有空间签名下载链接生成（零外部 CGO 依赖）。
+// Signer 生成七牛直传凭证和私有下载链接。
 type Signer struct {
 	cfg config.KodoConfig
 }
 
 func NewSigner(cfg config.KodoConfig) *Signer {
+	cfg.Domain = strings.TrimRight(strings.TrimSpace(cfg.Domain), "/")
 	return &Signer{cfg: cfg}
 }
 
 func (s *Signer) Enabled() bool {
-	return s.cfg.Enabled && s.cfg.AccessKey != "" && s.cfg.SecretKey != "" && s.cfg.Domain != ""
+	return s != nil && s.cfg.Enabled && s.cfg.AccessKey != "" && s.cfg.SecretKey != "" && s.cfg.Domain != ""
 }
 
 func (s *Signer) Bucket() string {
-	if s.cfg.Bucket == "" {
-		return "zhinengkefu"
-	}
-	return s.cfg.Bucket
+	return cmp.Or(s.cfg.Bucket, "zhinengkefu")
 }
 
-// UploadURL 根据七牛区域返回浏览器直传上传地址。
 func (s *Signer) UploadURL() string {
-	switch strings.ToLower(s.cfg.Region) {
-	case "z0":
-		return "https://up-z0.qiniup.com"
-	case "z1":
-		return "https://up-z1.qiniup.com"
-	case "na0":
-		return "https://up-na0.qiniup.com"
-	case "as0":
-		return "https://up-as0.qiniup.com"
+	region := strings.ToLower(s.cfg.Region)
+	switch region {
+	case "z0", "z1", "na0", "as0":
 	default:
-		return "https://up-z2.qiniup.com"
+		region = "z2"
 	}
+	return "https://up-" + region + ".qiniup.com"
 }
 
-// UploadToken 为指定 objectKey 生成带大小限制的客户端直传凭证。
+// 七牛签名协议要求 HMAC-SHA1 和带填充的 URL 安全 Base64。
+func (s *Signer) sign(raw string) string {
+	mac := hmac.New(sha1.New, []byte(s.cfg.SecretKey))
+	mac.Write([]byte(raw))
+	return s.cfg.AccessKey + ":" + base64.URLEncoding.EncodeToString(mac.Sum(nil))
+}
+
 func (s *Signer) UploadToken(objectKey string, maxBytes int64, ttl time.Duration) string {
 	if !s.Enabled() {
 		return "mock-upload-token"
@@ -57,45 +56,36 @@ func (s *Signer) UploadToken(objectKey string, maxBytes int64, ttl time.Duration
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
 	}
-	policy := map[string]any{
-		"scope":    fmt.Sprintf("%s:%s", s.Bucket(), objectKey),
-		"deadline": time.Now().Add(ttl).Unix(),
-	}
-	if maxBytes > 0 {
-		policy["fsizeLimit"] = maxBytes
-	}
-	rawPolicy, _ := json.Marshal(policy)
-	encodedPolicy := base64.URLEncoding.EncodeToString(rawPolicy)
-	mac := hmac.New(sha1.New, []byte(s.cfg.SecretKey))
-	_, _ = mac.Write([]byte(encodedPolicy))
-	encodedSign := base64.URLEncoding.EncodeToString(mac.Sum(nil))
-	return fmt.Sprintf("%s:%s:%s", s.cfg.AccessKey, encodedSign, encodedPolicy)
+	policy := struct {
+		Deadline int64  `json:"deadline"`
+		Limit    int64  `json:"fsizeLimit,omitempty"`
+		Scope    string `json:"scope"`
+	}{time.Now().Add(ttl).Unix(), max(0, maxBytes), s.Bucket() + ":" + objectKey}
+	raw, _ := json.Marshal(policy)
+	encoded := base64.URLEncoding.EncodeToString(raw)
+	return s.sign(encoded) + ":" + encoded
 }
 
-// PrivateDownloadURL 生成私有空间签名访问链接（默认有效期 7 天）。
 func (s *Signer) PrivateDownloadURL(objectKey string, ttl time.Duration) string {
+	key := strings.TrimLeft(objectKey, "/")
+	if s == nil || s.cfg.Domain == "" {
+		return "/local-media/" + key
+	}
 	if ttl <= 0 {
 		ttl = 7 * 24 * time.Hour
 	}
-	domain := strings.TrimRight(strings.TrimSpace(s.cfg.Domain), "/")
-	if domain == "" {
-		return "/local-media/" + strings.TrimLeft(objectKey, "/")
-	}
+	domain := s.cfg.Domain
 	if !strings.HasPrefix(domain, "http://") && !strings.HasPrefix(domain, "https://") {
+		scheme := "https://"
 		if s.cfg.AllowHTTP {
-			domain = "http://" + domain
-		} else {
-			domain = "https://" + domain
+			scheme = "http://"
 		}
+		domain = scheme + domain
 	}
-	escapedPath := (&url.URL{Path: "/" + strings.TrimLeft(objectKey, "/")}).EscapedPath()
-	deadline := time.Now().Add(ttl).Unix()
-	rawURL := fmt.Sprintf("%s%s?e=%d", domain, escapedPath, deadline)
+	path := (&url.URL{Path: "/" + key}).EscapedPath()
+	raw := domain + path + "?e=" + strconv.FormatInt(time.Now().Add(ttl).Unix(), 10)
 	if s.cfg.AccessKey == "" || s.cfg.SecretKey == "" {
-		return rawURL
+		return raw
 	}
-	mac := hmac.New(sha1.New, []byte(s.cfg.SecretKey))
-	_, _ = mac.Write([]byte(rawURL))
-	sign := base64.URLEncoding.EncodeToString(mac.Sum(nil))
-	return fmt.Sprintf("%s&token=%s:%s", rawURL, s.cfg.AccessKey, sign)
+	return raw + "&token=" + s.sign(raw)
 }

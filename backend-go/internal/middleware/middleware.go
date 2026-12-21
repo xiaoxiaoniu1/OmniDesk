@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -17,42 +19,48 @@ const (
 	ctxKeyAdmin    = "omnidesk.admin"
 	ctxKeyCustomer = "omnidesk.customer"
 	ctxKeyTraceID  = "omnidesk.trace_id"
+	traceHeader    = "X-Trace-Id"
 )
 
-// TraceAndRecovery 注入请求级 X-Trace-Id 并拦截 Panic 返回统一 JSON。
+// TraceAndRecovery 保留请求追踪号，响应已提交时不再追加错误体。
 func TraceAndRecovery() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		traceID := strings.TrimSpace(c.GetHeader("X-Trace-Id"))
+		traceID := strings.TrimSpace(c.GetHeader(traceHeader))
 		if traceID == "" {
 			traceID = ids.NewID()
 		}
 		c.Set(ctxKeyTraceID, traceID)
-		c.Header("X-Trace-Id", traceID)
-
+		c.Header(traceHeader, traceID)
 		defer func() {
-			if rec := recover(); rec != nil {
-				logger.L().Error("http panic recovered",
-					zap.String("traceId", traceID),
-					zap.String("path", c.Request.URL.Path),
-					zap.Any("panic", rec),
-				)
+			if recover() == nil {
+				return
+			}
+			c.Abort()
+			// 路由模板不含路径实参，异常值可能包含请求正文或凭证。
+			logger.L().Error("http panic recovered", zap.String("traceId", traceID), zap.String("path", c.FullPath()))
+			if !c.Writer.Written() {
 				response.Fail(c, errcode.Internal("服务器内部错误"))
-				c.Abort()
 			}
 		}()
 		c.Next()
 	}
 }
 
-// CORS 支持跨域与凭证携带（Cookie 会话刷新必须返回具体 Origin 与 Allow-Credentials）。
+// CORS 按完整来源匹配白名单，携带凭证时回显匹配的来源。
 func CORS(allowedOrigin string) gin.HandlerFunc {
+	allowedOrigin = strings.TrimSpace(allowedOrigin)
+	origins := make(map[string]bool)
+	for origin := range strings.SplitSeq(allowedOrigin, ",") {
+		origins[strings.TrimSpace(origin)] = true
+	}
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
-		if origin != "" && (allowedOrigin == "*" || strings.Contains(allowedOrigin, origin)) {
+		c.Writer.Header().Add("Vary", "Origin")
+		switch {
+		case origin != "" && (allowedOrigin == "*" || origins[origin]):
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Header("Access-Control-Allow-Credentials", "true")
-			c.Header("Vary", "Origin")
-		} else if allowedOrigin == "*" {
+		case origin == "" && allowedOrigin == "*":
 			c.Header("Access-Control-Allow-Origin", "*")
 		}
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
@@ -65,68 +73,54 @@ func CORS(allowedOrigin string) gin.HandlerFunc {
 	}
 }
 
-// AdminAuth 校验管理端 Authorization: Bearer <accessToken>，未登录返回 HTTP 401 + B0002。
 func AdminAuth(verifier port.AuthVerifier) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		token := ExtractBearerToken(c)
-		if token == "" {
-			response.Fail(c, errcode.Unauthorized("未登录或访问令牌缺失"))
-			c.Abort()
-			return
-		}
-		admin, err := verifier.VerifyAdminAccessToken(c.Request.Context(), token)
-		if err != nil || admin == nil {
-			response.Fail(c, errcode.Unauthorized("登录已过期，请重新登录"))
-			c.Abort()
-			return
-		}
-		c.Set(ctxKeyAdmin, admin)
-		c.Next()
-	}
+	return authenticate(verifier, ctxKeyAdmin, port.AuthVerifier.VerifyAdminAccessToken)
 }
 
-// CustomerAuth 校验客户侧 Authorization: Bearer <accessToken>，未登录返回 HTTP 401 + B0002。
 func CustomerAuth(verifier port.AuthVerifier) gin.HandlerFunc {
+	return authenticate(verifier, ctxKeyCustomer, port.AuthVerifier.VerifyCustomerAccessToken)
+}
+
+func authenticate[T any](verifier port.AuthVerifier, key string, verify func(port.AuthVerifier, context.Context, string) (*T, error)) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token := ExtractBearerToken(c)
-		if token == "" {
+		if token == "" || verifier == nil {
+			c.Abort()
 			response.Fail(c, errcode.Unauthorized("未登录或访问令牌缺失"))
-			c.Abort()
 			return
 		}
-		cust, err := verifier.VerifyCustomerAccessToken(c.Request.Context(), token)
-		if err != nil || cust == nil {
-			response.Fail(c, errcode.Unauthorized("登录已过期，请重新登录"))
+		identity, err := verify(verifier, c.Request.Context(), token)
+		if err != nil || identity == nil {
 			c.Abort()
+			var biz *errcode.BizError
+			if errors.As(err, &biz) && biz != nil && biz.Code == errcode.CodeForbidden {
+				response.Fail(c, biz)
+			} else {
+				response.Fail(c, errcode.Unauthorized("登录已过期，请重新登录"))
+			}
 			return
 		}
-		c.Set(ctxKeyCustomer, cust)
+		c.Set(key, identity)
 		c.Next()
 	}
 }
 
 func ExtractBearerToken(c *gin.Context) string {
-	raw := strings.TrimSpace(c.GetHeader("Authorization"))
-	if len(raw) > 7 && strings.EqualFold(raw[:7], "Bearer ") {
-		return strings.TrimSpace(raw[7:])
+	scheme, token, ok := strings.Cut(strings.TrimSpace(c.GetHeader("Authorization")), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return ""
 	}
-	return ""
+	return strings.TrimSpace(token)
 }
 
 func CurrentAdmin(c *gin.Context) *port.AdminIdentity {
-	if val, ok := c.Get(ctxKeyAdmin); ok {
-		if admin, ok := val.(*port.AdminIdentity); ok {
-			return admin
-		}
-	}
-	return nil
+	val, _ := c.Get(ctxKeyAdmin)
+	identity, _ := val.(*port.AdminIdentity)
+	return identity
 }
 
 func CurrentCustomer(c *gin.Context) *port.CustomerIdentity {
-	if val, ok := c.Get(ctxKeyCustomer); ok {
-		if cust, ok := val.(*port.CustomerIdentity); ok {
-			return cust
-		}
-	}
-	return nil
+	val, _ := c.Get(ctxKeyCustomer)
+	identity, _ := val.(*port.CustomerIdentity)
+	return identity
 }

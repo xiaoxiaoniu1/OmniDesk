@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -19,63 +22,85 @@ import (
 )
 
 func main() {
-	cfgPath := flag.String("config", "", "path to config.yaml")
+	path := flag.String("config", "", "path to config.yaml")
 	flag.Parse()
+	if err := run(*path); err != nil {
+		logger.L().Error("omnidesk-backend-go stopped", zap.Error(err))
+		_ = logger.L().Sync()
+		os.Exit(1)
+	}
+	logger.L().Info("omnidesk-backend-go stopped")
+	_ = logger.L().Sync()
+}
 
-	defer func() { _ = logger.L().Sync() }()
-
-	// 1. 加载配置（融合 config.yaml + .env + 系统环境变量）
-	cfg, err := config.Load(*cfgPath)
+func run(path string) (err error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cfg, err := config.Load(path)
 	if err != nil {
-		logger.L().Fatal("failed to load config", zap.Error(err))
+		return fmt.Errorf("load configuration: %w", err)
 	}
 
-	// 2. 初始化 MySQL 连接池（GORM）
-	db, err := gorm.Open(mysql.Open(cfg.MySQL.DSN), &gorm.Config{
-		Logger: gormlogger.Default.LogMode(gormlogger.Warn),
-	})
+	pool, err := sql.Open(mysql.DefaultDriverName, cfg.MySQL.DSN)
 	if err != nil {
-		logger.L().Fatal("failed to connect mysql", zap.Error(err))
+		return fmt.Errorf("open mysql: %w", err)
 	}
-	sqlDB, err := db.DB()
+	defer func() { err = errors.Join(err, pool.Close()) }()
+	db, err := connectMySQL(ctx, pool, cfg.MySQL)
 	if err != nil {
-		logger.L().Fatal("failed to unwrap sql.DB", zap.Error(err))
+		return fmt.Errorf("connect mysql: %w", err)
 	}
-	if cfg.MySQL.MaxOpenConns > 0 {
-		sqlDB.SetMaxOpenConns(cfg.MySQL.MaxOpenConns)
-	}
-	if cfg.MySQL.MaxIdleConns > 0 {
-		sqlDB.SetMaxIdleConns(cfg.MySQL.MaxIdleConns)
-	}
-	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 
-	// 3. 初始化 Redis 客户端
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     cfg.Redis.Addr,
-		Password: cfg.Redis.Password,
-		DB:       cfg.Redis.DB,
-		PoolSize: cfg.Redis.PoolSize,
+		Addr:                  cfg.Redis.Addr,
+		Password:              cfg.Redis.Password,
+		DB:                    cfg.Redis.DB,
+		PoolSize:              cfg.Redis.PoolSize,
+		ContextTimeoutEnabled: true,
 	})
-	defer func() { _ = rdb.Close() }()
+	defer func() { err = errors.Join(err, rdb.Close()) }()
 
-	// 4. 组装并启动全栈应用
 	application, err := app.New(cfg, db, rdb, nil)
 	if err != nil {
-		logger.L().Fatal("failed to assemble application", zap.Error(err))
+		return fmt.Errorf("assemble application: %w", err)
 	}
-	ctx := context.Background()
+	// 构造服务时已经分配后台资源，启动失败也要先关应用再关连接池。
+	defer func() {
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		application.Shutdown(shutdown)
+		err = errors.Join(err, shutdown.Err())
+	}()
 	if err := application.Start(ctx); err != nil {
-		logger.L().Fatal("failed to start application", zap.Error(err))
+		return fmt.Errorf("start application: %w", err)
+	}
+	<-ctx.Done()
+	stop()
+	logger.L().Info("shutting down omnidesk-backend-go")
+	return nil
+}
+
+func connectMySQL(ctx context.Context, pool *sql.DB, cfg config.MySQLConfig) (*gorm.DB, error) {
+	if cfg.MaxOpenConns > 0 {
+		pool.SetMaxOpenConns(cfg.MaxOpenConns)
+	}
+	if cfg.MaxIdleConns > 0 {
+		pool.SetMaxIdleConns(cfg.MaxIdleConns)
+	}
+	pool.SetConnMaxLifetime(30 * time.Minute)
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := pool.PingContext(probe); err != nil {
+		return nil, err
 	}
 
-	// 5. 监听系统退出信号并优雅停机
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-sigCh
-	logger.L().Info("shutting down omnidesk-backend-go", zap.String("signal", sig.String()))
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	application.Shutdown(shutdownCtx)
-	logger.L().Info("omnidesk-backend-go stopped cleanly")
+	sqlLog := gormlogger.New(zap.NewStdLog(logger.L()), gormlogger.Config{
+		LogLevel:             gormlogger.Warn,
+		SlowThreshold:        200 * time.Millisecond,
+		ParameterizedQueries: true,
+	})
+	return gorm.Open(mysql.New(mysql.Config{Conn: pool, DSN: cfg.DSN}), &gorm.Config{
+		Logger:               sqlLog,
+		DisableAutomaticPing: true,
+	})
 }

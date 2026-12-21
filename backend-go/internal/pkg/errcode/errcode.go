@@ -1,7 +1,7 @@
 package errcode
 
 import (
-	"fmt"
+	"cmp"
 	"net/http"
 )
 
@@ -22,7 +22,10 @@ type BizError struct {
 }
 
 func (e *BizError) Error() string {
-	return fmt.Sprintf("[%s] %s", e.Code, e.Msg)
+	if e == nil {
+		return "<nil>"
+	}
+	return "[" + e.Code + "] " + e.Msg
 }
 
 func New(code, msg string) *BizError {
@@ -37,26 +40,17 @@ func New(code, msg string) *BizError {
 }
 
 func IllegalParam(msg string) *BizError {
-	return &BizError{Code: CodeIllegalParameter, Msg: msg, HTTPStatus: http.StatusOK}
+	return New(CodeIllegalParameter, msg)
 }
 
 func Unauthorized(msg string) *BizError {
-	if msg == "" {
-		msg = "未登录或登录已过期"
-	}
-	return &BizError{Code: CodeUnauthorized, Msg: msg, HTTPStatus: http.StatusUnauthorized}
+	return New(CodeUnauthorized, cmp.Or(msg, "未登录或登录已过期"))
 }
 
 func Forbidden(msg string) *BizError {
-	if msg == "" {
-		msg = "无权访问该资源"
-	}
-	return &BizError{Code: CodeForbidden, Msg: msg, HTTPStatus: http.StatusForbidden}
+	return New(CodeForbidden, cmp.Or(msg, "无权访问该资源"))
 }
 
 func Internal(msg string) *BizError {
-	if msg == "" {
-		msg = "系统繁忙，请稍后重试"
-	}
-	return &BizError{Code: CodeUnError, Msg: msg, HTTPStatus: http.StatusOK}
+	return New(CodeUnError, cmp.Or(msg, "系统繁忙，请稍后重试"))
 }

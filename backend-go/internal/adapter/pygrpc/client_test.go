@@ -12,6 +12,8 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/config"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -33,6 +35,9 @@ func (f *fakeAIServer) Health(ctx context.Context, _ *aiv1.HealthRequest) (*aiv1
 }
 
 func (f *fakeAIServer) StreamAgentReply(req *aiv1.AgentReplyRequest, stream grpc.ServerStreamingServer[aiv1.AgentReplyEvent]) error {
+	if req.GetUserQuestion() == "unavailable" {
+		return status.Error(codes.Unavailable, "upstream unavailable")
+	}
 	if req.GetUserQuestion() == "block-until-cancel" {
 		if err := stream.Send(&aiv1.AgentReplyEvent{
 			Payload: &aiv1.AgentReplyEvent_Delta{
@@ -50,7 +55,7 @@ func (f *fakeAIServer) StreamAgentReply(req *aiv1.AgentReplyRequest, stream grpc
 
 	if err := stream.Send(&aiv1.AgentReplyEvent{
 		Payload: &aiv1.AgentReplyEvent_Delta{
-			Delta: &aiv1.StreamDelta{ChunkSeq: 1, CumulativeText: "您好，为您解答"},
+			Delta: &aiv1.StreamDelta{ChunkSeq: 1, CumulativeReasoning: "检索中", CumulativeText: "您好，为您解答"},
 		},
 	}); err != nil {
 		return err
@@ -160,10 +165,10 @@ func setupBufconnClient(t *testing.T, srv *fakeAIServer) *pygrpc.Client {
 	return client
 }
 
-func TestPyGRPCClientAllRPCsAndStreamCancellation(t *testing.T) {
-	srv := &fakeAIServer{cancelObserved: make(chan struct{})}
-	client := setupBufconnClient(t, srv)
-	ctx := context.Background()
+func TestPyGRPCClientAllRPCs(t *testing.T) {
+	client := setupBufconnClient(t, &fakeAIServer{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
 	h, err := client.Health(ctx)
 	if err != nil || !h.GetOk() || h.GetJudgeFingerprint() != "fp-test-v1" {
@@ -172,7 +177,10 @@ func TestPyGRPCClientAllRPCsAndStreamCancellation(t *testing.T) {
 
 	var deltaCount, finalCount int
 	err = client.StreamAgentReply(ctx, &aiv1.AgentReplyRequest{UserQuestion: "如何申请专票"}, func(ev *aiv1.AgentReplyEvent) error {
-		if ev.GetDelta() != nil {
+		if delta := ev.GetDelta(); delta != nil {
+			if delta.GetChunkSeq() != 1 || delta.GetCumulativeReasoning() != "检索中" || delta.GetCumulativeText() != "您好，为您解答" || finalCount != 0 {
+				t.Fatal("unexpected stream delta")
+			}
 			deltaCount++
 		}
 		if ev.GetFinal() != nil {
@@ -182,21 +190,6 @@ func TestPyGRPCClientAllRPCsAndStreamCancellation(t *testing.T) {
 	})
 	if err != nil || deltaCount != 1 || finalCount != 1 {
 		t.Fatalf("StreamAgentReply failed: err=%v deltas=%d finals=%d", err, deltaCount, finalCount)
-	}
-
-	// 验证客户端取消 context 时可立即中断流并传导到服务端
-	cancelCtx, cancel := context.WithCancel(ctx)
-	err = client.StreamAgentReply(cancelCtx, &aiv1.AgentReplyRequest{UserQuestion: "block-until-cancel"}, func(ev *aiv1.AgentReplyEvent) error {
-		cancel()
-		return nil
-	})
-	if err == nil || (!errors.Is(err, context.Canceled) && status.Code(err) != codes.Canceled) {
-		t.Fatalf("expected canceled error, got: %v", err)
-	}
-	select {
-	case <-srv.cancelObserved:
-	case <-time.After(2 * time.Second):
-		t.Fatal("server did not observe stream context cancellation")
 	}
 
 	listResp, err := client.ListKnowledgeDocuments(ctx, &aiv1.ListKnowledgeDocumentsRequest{Limit: 10})
@@ -230,5 +223,102 @@ func TestPyGRPCClientAllRPCsAndStreamCancellation(t *testing.T) {
 	})
 	if err != nil || len(scoreResp.GetResults()) != 1 {
 		t.Fatalf("ScoreRagBatch: %v", err)
+	}
+}
+
+func TestStreamCancellation(t *testing.T) {
+	stop := errors.New("stop callback")
+	for _, tc := range []struct {
+		name string
+		want error
+	}{{"parent", context.Canceled}, {"callback", stop}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &fakeAIServer{cancelObserved: make(chan struct{})}
+			client := setupBufconnClient(t, srv)
+			deadline, stopWaiting := context.WithTimeout(t.Context(), 3*time.Second)
+			defer stopWaiting()
+			ctx, cancel := context.WithCancel(deadline)
+			defer cancel()
+			req := &aiv1.AgentReplyRequest{UserQuestion: "block-until-cancel"}
+			err := client.StreamAgentReply(ctx, req, func(*aiv1.AgentReplyEvent) error {
+				if tc.want == stop {
+					return stop
+				}
+				cancel()
+				return nil
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			select {
+			case <-srv.cancelObserved:
+			case <-deadline.Done():
+				t.Fatal("server did not observe stream cancellation")
+			}
+		})
+	}
+}
+
+func TestStreamDeadlineAndStatus(t *testing.T) {
+	client := setupBufconnClient(t, &fakeAIServer{})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := client.StreamAgentReply(ctx, &aiv1.AgentReplyRequest{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	err := client.StreamAgentReply(ctx, &aiv1.AgentReplyRequest{UserQuestion: "unavailable"}, nil)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("upstream status lost: %v", err)
+	}
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	err = client.StreamAgentReply(short, &aiv1.AgentReplyRequest{UserQuestion: "block-until-cancel"}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) && status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("missing timeout: %v", err)
+	}
+}
+
+func TestClientRequestBoundaries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	client := setupBufconnClient(t, &fakeAIServer{})
+	if _, err := client.ListKnowledgeDocuments(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.SearchKnowledge(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.SaveKnowledgeDocument(ctx, nil); err == nil {
+		t.Error("nil save request accepted")
+	}
+	if _, err := client.ScoreRagBatch(ctx, nil); err == nil {
+		t.Error("nil score request accepted")
+	}
+	if err := client.StreamAgentReply(ctx, nil, nil); err == nil {
+		t.Error("nil stream request accepted")
+	}
+	if _, err := pygrpc.NewClientFromConn(nil).Health(ctx); status.Code(err) != codes.Unavailable {
+		t.Fatalf("nil connection: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBorrowedConnectionOwnership(t *testing.T) {
+	conn, err := grpc.NewClient("passthrough:///borrowed", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	borrowed := pygrpc.NewClientFromConn(conn)
+	if err := borrowed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if conn.GetState() == connectivity.Shutdown {
+		t.Fatal("adapter closed a borrowed connection")
 	}
 }
