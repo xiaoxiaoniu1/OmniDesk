@@ -45,10 +45,13 @@ func TestAdminAgentTaskHandlerRoutes(t *testing.T) {
 	})
 	_, _ = gov.BeginOperation(ctx, agentgov.BeginOperationInput{
 		OperationID: "task_h1:1:c1", TaskID: "task_h1", SessionID: "sess_h1",
-		CustomerID: "cust_1", StepNo: 1, ToolName: "cs_work_order_create",
+		CustomerID: "cust_1", StepNo: 1, ArgumentsSummary: "private-arguments", ToolName: "cs_work_order_create",
 		OperationKind: "WORK_ORDER_CREATE", SideEffectLevel: "REVERSIBLE",
 	})
 
+	if err := gov.MarkOperationSuccess(ctx, "task_h1:1:c1", "private-observation", "CREATED", "1"); err != nil {
+		t.Fatal(err)
+	}
 	r := gin.New()
 	agenthandler.NewHandler(gov).RegisterRoutes(r, stubAgentAuth{})
 
@@ -56,7 +59,7 @@ func TestAdminAgentTaskHandlerRoutes(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/admin/agent/tasks?sessionId=sess_h1", nil)
 	req.Header.Set("Authorization", "Bearer ok")
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"task_h1"`)) {
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"task_h1"`)) || !bytes.Contains(w.Body.Bytes(), []byte(`"operations":[]`)) {
 		t.Fatalf("GET /api/admin/agent/tasks unexpected: %d %s", w.Code, w.Body.String())
 	}
 
@@ -64,7 +67,7 @@ func TestAdminAgentTaskHandlerRoutes(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/api/admin/agent/tasks/task_h1", nil)
 	req.Header.Set("Authorization", "Bearer ok")
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"cs_work_order_create"`)) {
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"cs_work_order_create"`)) || bytes.Contains(w.Body.Bytes(), []byte("private-")) {
 		t.Fatalf("GET /api/admin/agent/tasks/task_h1 unexpected: %d %s", w.Code, w.Body.String())
 	}
 }

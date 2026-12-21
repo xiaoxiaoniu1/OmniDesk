@@ -3,7 +3,6 @@ package schedule
 import (
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/middleware"
@@ -12,60 +11,6 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	schedulesvc "github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/service/schedule"
 )
-
-const (
-	localDateTimeLayout   = "2006-01-02T15:04:05"
-	localDateTimeMsLayout = "2006-01-02T15:04:05.000"
-)
-
-type saveTaskRequest struct {
-	Cron        string `json:"cron"`
-	Script      string `json:"script"`
-	Description string `json:"description"`
-	Status      string `json:"status"`
-}
-
-type updateStatusRequest struct {
-	Status string `json:"status"`
-}
-
-type scriptResponse struct {
-	Code               string `json:"code"`
-	Name               string `json:"name"`
-	DefaultCron        string `json:"defaultCron"`
-	DefaultDescription string `json:"defaultDescription"`
-}
-
-type taskResponse struct {
-	ID          string  `json:"id"`
-	Cron        string  `json:"cron"`
-	Script      string  `json:"script"`
-	Status      string  `json:"status"`
-	Description string  `json:"description"`
-	NextRunAt   *string `json:"nextRunAt"`
-	LastRunAt   *string `json:"lastRunAt"`
-	UpdatedBy   string  `json:"updatedBy"`
-	UpdatedAt   *string `json:"updatedAt"`
-}
-
-type taskLogResponse struct {
-	ID         int64   `json:"id"`
-	TaskID     string  `json:"taskId"`
-	Script     string  `json:"script"`
-	Pod        string  `json:"pod"`
-	Status     string  `json:"status"`
-	Result     string  `json:"result"`
-	ExecutedAt *string `json:"executedAt"`
-	FinishedAt *string `json:"finishedAt"`
-	ElapsedMs  int64   `json:"elapsedMs"`
-}
-
-type taskLogPageResponse struct {
-	Items    []taskLogResponse `json:"items"`
-	Total    int64             `json:"total"`
-	Page     int               `json:"page"`
-	PageSize int               `json:"pageSize"`
-}
 
 // Handler 负责后台动态定时任务管理的 HTTP 入口。
 type Handler struct {
@@ -126,23 +71,35 @@ func (h *Handler) ListTasks(c *gin.Context) {
 
 // CreateTask 处理 POST /api/admin/system/schedules。
 func (h *Handler) CreateTask(c *gin.Context) {
+	h.saveTask(c, false)
+}
+
+// UpdateTask 处理 PUT /api/admin/system/schedules/:taskId。
+func (h *Handler) UpdateTask(c *gin.Context) {
+	h.saveTask(c, true)
+}
+
+func (h *Handler) saveTask(c *gin.Context, update bool) {
 	admin, ok := requireAdmin(c)
 	if !ok {
 		return
 	}
 	var req saveTaskRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
-	item, err := h.svc.CreateTask(
-		c.Request.Context(),
-		req.Cron,
-		req.Script,
-		req.Description,
-		req.Status,
-		operatorDisplayName(admin),
-	)
+	ctx, operator := c.Request.Context(), operatorDisplayName(admin)
+	var item *schedulesvc.TaskItem
+	var err error
+	if update {
+		item, err = h.svc.UpdateTask(ctx, c.Param("taskId"), req.Cron, req.Script, req.Description, req.Status, operator)
+	} else {
+		item, err = h.svc.CreateTask(ctx, req.Cron, req.Script, req.Description, req.Status, operator)
+	}
+	respondTask(c, item, err)
+}
+
+func respondTask(c *gin.Context, item *schedulesvc.TaskItem, err error) {
 	if err != nil {
 		response.Fail(c, err)
 		return
@@ -150,31 +107,12 @@ func (h *Handler) CreateTask(c *gin.Context) {
 	response.OK(c, toTaskResponse(*item))
 }
 
-// UpdateTask 处理 PUT /api/admin/system/schedules/:taskId。
-func (h *Handler) UpdateTask(c *gin.Context) {
-	admin, ok := requireAdmin(c)
-	if !ok {
-		return
-	}
-	var req saveTaskRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+func bind(c *gin.Context, dst any) bool {
+	if err := c.ShouldBindJSON(dst); err != nil {
 		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
-		return
+		return false
 	}
-	item, err := h.svc.UpdateTask(
-		c.Request.Context(),
-		c.Param("taskId"),
-		req.Cron,
-		req.Script,
-		req.Description,
-		req.Status,
-		operatorDisplayName(admin),
-	)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, toTaskResponse(*item))
+	return true
 }
 
 // UpdateStatus 处理 POST /api/admin/system/schedules/:taskId/status。
@@ -184,8 +122,7 @@ func (h *Handler) UpdateStatus(c *gin.Context) {
 		return
 	}
 	var req updateStatusRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
 	item, err := h.svc.UpdateStatus(
@@ -194,11 +131,7 @@ func (h *Handler) UpdateStatus(c *gin.Context) {
 		req.Status,
 		operatorDisplayName(admin),
 	)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, toTaskResponse(*item))
+	respondTask(c, item, err)
 }
 
 // DeleteTask 处理 DELETE /api/admin/system/schedules/:taskId。
@@ -267,29 +200,6 @@ func operatorDisplayName(admin *port.AdminIdentity) string {
 		return name
 	}
 	return admin.UserID
-}
-
-func toTaskResponse(item schedulesvc.TaskItem) taskResponse {
-	updatedCopy := item.UpdatedAt
-	return taskResponse{
-		ID:          item.TaskID,
-		Cron:        item.Cron,
-		Script:      item.Script,
-		Status:      item.Status,
-		Description: item.Description,
-		NextRunAt:   formatTimePtr(item.NextRunAt, localDateTimeLayout),
-		LastRunAt:   formatTimePtr(item.LastRunAt, localDateTimeLayout),
-		UpdatedBy:   item.UpdatedBy,
-		UpdatedAt:   formatTimePtr(&updatedCopy, localDateTimeLayout),
-	}
-}
-
-func formatTimePtr(t *time.Time, layout string) *string {
-	if t == nil || t.IsZero() {
-		return nil
-	}
-	s := t.In(time.Local).Format(layout)
-	return &s
 }
 
 func parseQueryInt(c *gin.Context, key string, fallback int) int {

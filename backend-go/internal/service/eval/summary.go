@@ -1,353 +1,199 @@
 package eval
 
 import (
+	"cmp"
 	"encoding/json"
 	"math"
-	"sort"
+	"slices"
 	"strings"
-	"unicode"
 
-	aiv1 "github.com/xiaoxiaoniu1/OmniDesk/backend-go/api/gen/ai/v1"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/model"
-	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/errcode"
+	"gorm.io/gorm"
 )
 
-// MatchesExpectedChannel 判断实际通道是否命中预期通道；ANY 返回 nil。
-func MatchesExpectedChannel(expected, actual string) *bool {
-	exp := strings.ToUpper(strings.TrimSpace(expected))
-	if exp == "" || exp == "ANY" {
-		return nil
-	}
-	var matched bool
-	switch exp {
-	case "FAQ":
-		matched = actual == ChannelFAQDirect
-	case "RAG":
-		matched = actual == ChannelRAGDoc || actual == ChannelRAGFAQBridge
-	case "REJECT":
-		matched = actual == ChannelNoEvidence
-	default:
-		matched = false
-	}
-	return &matched
+type metricStat struct {
+	sum            float64
+	scored, errors int
 }
 
-// CheckMissingEvidence 校验黄金文档与关键证据短语是否出现在召回上下文片段中。
-func CheckMissingEvidence(goldenDocID string, evidenceList []string, contexts []ContextSnippet) []string {
-	if len(evidenceList) == 0 {
-		return []string{}
-	}
-	expectedPrefix := ""
-	if trimmed := strings.TrimSpace(goldenDocID); trimmed != "" {
-		expectedPrefix = "doc:" + trimmed + "#"
-	}
+func (m *metricStat) add(value float64) {
+	m.sum += value
+	m.scored++
+}
 
-	var corpus strings.Builder
-	for _, snippet := range contexts {
-		docID := strings.TrimSpace(snippet.DocID)
-		if expectedPrefix == "" || strings.HasPrefix(docID, expectedPrefix) || docID == strings.TrimSpace(goldenDocID) {
-			corpus.WriteString(snippet.Text)
-		}
+// 精确分位数需要保留延迟序列；其余统计只保留分子、分母和错误数。
+type runSummary struct {
+	metrics                          []metricStat
+	byChannel                        map[string][]metricStat
+	channels, rerankStatuses         map[string]int
+	elapsed                          []int64
+	total, faqDirect, faqBridged     int
+	routingChecked, routingMatched   int
+	evidenceChecked, evidencePassed  int
+	rerankApplicable, rerankOK       int
+	manualReview, generationFailures int
+	withoutReference                 int
+}
+
+func newSummary() *runSummary {
+	return &runSummary{
+		metrics:        make([]metricStat, len(AllMetrics)),
+		byChannel:      make(map[string][]metricStat),
+		channels:       make(map[string]int),
+		rerankStatuses: make(map[string]int),
 	}
-	normalizedCorpus := stripAllWhitespace(corpus.String())
-	missing := make([]string, 0)
-	for _, fact := range evidenceList {
-		trimmed := strings.TrimSpace(fact)
-		if trimmed == "" {
-			continue
-		}
-		if !strings.Contains(normalizedCorpus, stripAllWhitespace(trimmed)) {
-			missing = append(missing, fact)
-		}
-	}
-	return missing
 }
 
 // SummarizeResults 计算整批评测结果的聚合指标、通道分布、分流准确率、证据通过率与延迟分位。
 func SummarizeResults(rows []model.RagEvalResult) map[string]any {
-	summary := make(map[string]any)
-	summary["total"] = len(rows)
+	s := newSummary()
+	s.addRows(rows)
+	return s.report()
+}
 
-	metrics := make(map[string]any, len(AllMetrics))
-	for _, metric := range AllMetrics {
-		var vals []float64
-		errCount := 0
-		for i := range rows {
-			if sc := scoreOf(&rows[i], metric); sc != nil {
-				vals = append(vals, *sc)
-			}
-			errMap := parseJSONObject(rows[i].ErrorsJSON)
-			if _, hasErr := errMap[metric]; hasErr {
-				errCount++
-			}
-		}
-		var meanVal any
-		if len(vals) > 0 {
-			meanVal = round4(meanFloat64(vals))
-		}
-		metrics[metric] = map[string]any{
-			"mean":   meanVal,
-			"scored": len(vals),
-			"errors": errCount,
-		}
+func summarizeRun(db *gorm.DB, runID string) ([]byte, error) {
+	s := newSummary()
+	var batch []model.RagEvalResult
+	err := db.Select("id", "actual_channel", "faq_bridged", "routing_matched", "source_evidence_passed",
+		"review_status", "reference_answer", "rerank_status", "elapsed_ms", "errors_json", "faithfulness",
+		"response_relevancy", "context_precision", "context_recall", "factual_correctness").
+		Where("run_id = ?", runID).FindInBatches(&batch, 256, func(_ *gorm.DB, _ int) error {
+		s.addRows(batch)
+		return nil
+	}).Error
+	if err != nil {
+		return nil, err
 	}
-	summary["metrics"] = metrics
+	return json.Marshal(s.report())
+}
 
-	channels := make(map[string]int)
-	rerankStatuses := make(map[string]int)
-	routingChecked := 0
-	routingMatched := 0
-	faqDirect := 0
-	faqBridged := 0
-	evidenceChecked := 0
-	evidencePassed := 0
-	manualReview := 0
-	generationFailures := 0
-	withoutReference := 0
-	rerankApplicable := 0
-	rerankOK := 0
-	elapsedList := make([]int64, 0, len(rows))
-
+func (s *runSummary) addRows(rows []model.RagEvalResult) {
+	s.total += len(rows)
 	for i := range rows {
 		row := &rows[i]
-		ch := row.ActualChannel
-		if ch == "" {
-			ch = "UNKNOWN"
-		}
-		channels[ch]++
+		ch := cmp.Or(row.ActualChannel, "UNKNOWN")
+		s.channels[ch]++
 		if ch == ChannelFAQDirect {
-			faqDirect++
+			s.faqDirect++
 		}
 		if row.FAQBridged {
-			faqBridged++
+			s.faqBridged++
 		}
 		if row.RoutingMatched != nil {
-			routingChecked++
+			s.routingChecked++
 			if *row.RoutingMatched {
-				routingMatched++
+				s.routingMatched++
 			}
 		}
 		if row.SourceEvidencePassed != nil {
-			evidenceChecked++
+			s.evidenceChecked++
 			if *row.SourceEvidencePassed {
-				evidencePassed++
+				s.evidencePassed++
 			}
 		}
-		if row.ReviewStatus == "MANUAL" {
-			manualReview++
-		}
-		if row.ReviewStatus == "GENERATION_FAILURE" {
-			generationFailures++
+		switch row.ReviewStatus {
+		case "MANUAL":
+			s.manualReview++
+		case "GENERATION_FAILURE":
+			s.generationFailures++
 		}
 		if strings.TrimSpace(row.ReferenceAnswer) == "" {
-			withoutReference++
+			s.withoutReference++
 		}
-
-		rerank := row.RerankStatus
-		if rerank == "" {
-			rerank = "NOT_APPLICABLE"
-		}
-		rerankStatuses[rerank]++
+		rerank := cmp.Or(row.RerankStatus, "NOT_APPLICABLE")
+		s.rerankStatuses[rerank]++
 		switch rerank {
 		case "RERANKED", "TIMEOUT", "UNAVAILABLE", "INVALID_RESPONSE", "BUSY":
-			rerankApplicable++
+			s.rerankApplicable++
 			if rerank == "RERANKED" {
-				rerankOK++
+				s.rerankOK++
 			}
 		}
 		if row.ElapsedMs >= 0 {
-			elapsedList = append(elapsedList, row.ElapsedMs)
+			s.elapsed = append(s.elapsed, row.ElapsedMs)
 		}
+		s.addScores(ch, row)
 	}
-
-	sort.Slice(elapsedList, func(i, j int) bool { return elapsedList[i] < elapsedList[j] })
-	latency := map[string]any{
-		"p50": percentileInt64(elapsedList, 0.50),
-		"p95": percentileInt64(elapsedList, 0.95),
-	}
-
-	var routingAcc any
-	if routingChecked > 0 {
-		routingAcc = round4(float64(routingMatched) / float64(routingChecked))
-	}
-	faqDirectRate := 0.0
-	faqBridgedRate := 0.0
-	if len(rows) > 0 {
-		faqDirectRate = round4(float64(faqDirect) / float64(len(rows)))
-		faqBridgedRate = round4(float64(faqBridged) / float64(len(rows)))
-	}
-	routing := map[string]any{
-		"checked":         routingChecked,
-		"matched":         routingMatched,
-		"accuracy":        routingAcc,
-		"faqDirectCount":  faqDirect,
-		"faqDirectRate":   faqDirectRate,
-		"faqBridgedCount": faqBridged,
-		"faqBridgedRate":  faqBridgedRate,
-	}
-
-	var evidenceRate any
-	if evidenceChecked > 0 {
-		evidenceRate = round4(float64(evidencePassed) / float64(evidenceChecked))
-	}
-	evidence := map[string]any{
-		"checked":  evidenceChecked,
-		"passed":   evidencePassed,
-		"passRate": evidenceRate,
-	}
-
-	var rerankRate any
-	if rerankApplicable > 0 {
-		rerankRate = round4(float64(rerankOK) / float64(rerankApplicable))
-	}
-	rerankHealth := map[string]any{
-		"applicable": rerankApplicable,
-		"ok":         rerankOK,
-		"okRate":     rerankRate,
-	}
-
-	summary["channels"] = channels
-	summary["channelMetrics"] = summarizeByChannel(rows)
-	summary["routing"] = routing
-	summary["sourceEvidence"] = evidence
-	summary["rerank"] = rerankHealth
-	summary["rerankStatuses"] = rerankStatuses
-	summary["elapsedMs"] = latency
-	summary["manualReview"] = manualReview
-	summary["generationFailures"] = generationFailures
-	summary["withoutReference"] = withoutReference
-	return summary
 }
 
-func summarizeByChannel(rows []model.RagEvalResult) map[string]map[string]float64 {
-	grouped := make(map[string][]model.RagEvalResult)
-	var order []string
-	for _, r := range rows {
-		ch := r.ActualChannel
-		if ch == "" {
-			ch = "UNKNOWN"
-		}
-		if _, exists := grouped[ch]; !exists {
-			order = append(order, ch)
-		}
-		grouped[ch] = append(grouped[ch], r)
+func (s *runSummary) addScores(channel string, row *model.RagEvalResult) {
+	group := s.byChannel[channel]
+	if group == nil {
+		group = make([]metricStat, len(AllMetrics))
+		s.byChannel[channel] = group
 	}
-	out := make(map[string]map[string]float64)
-	for _, ch := range order {
+	errs := parseJSONObject(row.ErrorsJSON)
+	for i, metric := range AllMetrics {
+		if sc := scoreOf(row, metric); sc != nil {
+			s.metrics[i].add(*sc)
+			group[i].add(*sc)
+		}
+		if _, ok := errs[metric]; ok {
+			s.metrics[i].errors++
+		}
+	}
+}
+
+func checkedRate(matched, checked int) any {
+	if checked == 0 {
+		return nil
+	}
+	return round4(float64(matched) / float64(checked))
+}
+
+func (s *runSummary) report() map[string]any {
+	metrics := make(map[string]any, len(AllMetrics))
+	for j, name := range AllMetrics {
+		stat := s.metrics[j]
+		var mean any
+		if stat.scored > 0 {
+			mean = round4(stat.sum / float64(stat.scored))
+		}
+		metrics[name] = map[string]any{"mean": mean, "scored": stat.scored, "errors": stat.errors}
+	}
+	byChannel := make(map[string]map[string]float64)
+	for channel, group := range s.byChannel {
 		means := make(map[string]float64)
-		for _, metric := range AllMetrics {
-			var vals []float64
-			for i := range grouped[ch] {
-				if sc := scoreOf(&grouped[ch][i], metric); sc != nil {
-					vals = append(vals, *sc)
-				}
-			}
-			if len(vals) > 0 {
-				means[metric] = round4(meanFloat64(vals))
+		for j, stat := range group {
+			if stat.scored > 0 {
+				means[AllMetrics[j]] = round4(stat.sum / float64(stat.scored))
 			}
 		}
 		if len(means) > 0 {
-			out[ch] = means
+			byChannel[channel] = means
 		}
 	}
-	return out
-}
-
-// CompareRunResults 对比相同裁判指纹的两个已完成批次，输出公共样本涨跌明细。
-func CompareRunResults(beforeRun *model.RagEvalRun, beforeRows []model.RagEvalResult, afterRun *model.RagEvalRun, afterRows []model.RagEvalResult) (*CompareResponse, error) {
-	if !IsCompletedStatus(beforeRun.Status) || !IsCompletedStatus(afterRun.Status) {
-		return nil, errcode.IllegalParam("仅支持对比已完成（成功或部分失败）的评测批次")
+	slices.Sort(s.elapsed)
+	return map[string]any{
+		"total":          s.total,
+		"metrics":        metrics,
+		"channels":       s.channels,
+		"channelMetrics": byChannel,
+		"routing": map[string]any{
+			"checked":         s.routingChecked,
+			"matched":         s.routingMatched,
+			"accuracy":        checkedRate(s.routingMatched, s.routingChecked),
+			"faqDirectCount":  s.faqDirect,
+			"faqDirectRate":   round4(float64(s.faqDirect) / float64(max(1, s.total))),
+			"faqBridgedCount": s.faqBridged,
+			"faqBridgedRate":  round4(float64(s.faqBridged) / float64(max(1, s.total))),
+		},
+		"sourceEvidence": map[string]any{
+			"checked":  s.evidenceChecked,
+			"passed":   s.evidencePassed,
+			"passRate": checkedRate(s.evidencePassed, s.evidenceChecked),
+		},
+		"rerank": map[string]any{
+			"applicable": s.rerankApplicable,
+			"ok":         s.rerankOK,
+			"okRate":     checkedRate(s.rerankOK, s.rerankApplicable),
+		},
+		"rerankStatuses":     s.rerankStatuses,
+		"elapsedMs":          map[string]any{"p50": percentileInt64(s.elapsed, 0.5), "p95": percentileInt64(s.elapsed, 0.95)},
+		"manualReview":       s.manualReview,
+		"generationFailures": s.generationFailures,
+		"withoutReference":   s.withoutReference,
 	}
-	beforeFP := extractJudgeFingerprint(beforeRun.JudgeConfigJSON)
-	afterFP := extractJudgeFingerprint(afterRun.JudgeConfigJSON)
-	if beforeFP == "" || afterFP == "" || beforeFP != afterFP {
-		return nil, errcode.IllegalParam("两个批次使用的裁判模型、参数或 RAGAS 版本不同，不能直接对比")
-	}
-
-	left := make(map[string]model.RagEvalResult, len(beforeRows))
-	for _, r := range beforeRows {
-		left[resultMatchKey(&r)] = r
-	}
-
-	changes := make([]map[string]any, 0)
-	matchedBefore := make(map[string][]float64)
-	matchedAfter := make(map[string][]float64)
-	improved := 0
-	regressed := 0
-	unchanged := 0
-
-	for _, newRow := range afterRows {
-		key := resultMatchKey(&newRow)
-		oldRow, found := left[key]
-		if !found {
-			continue
-		}
-		delta := make(map[string]float64)
-		sumDelta := 0.0
-		cntDelta := 0
-		for _, metric := range AllMetrics {
-			oldVal := scoreOf(&oldRow, metric)
-			newVal := scoreOf(&newRow, metric)
-			if oldVal != nil && newVal != nil {
-				diff := round4(*newVal - *oldVal)
-				delta[metric] = diff
-				sumDelta += diff
-				cntDelta++
-				matchedBefore[metric] = append(matchedBefore[metric], *oldVal)
-				matchedAfter[metric] = append(matchedAfter[metric], *newVal)
-			}
-		}
-		if cntDelta > 0 {
-			switch {
-			case sumDelta > 0.005:
-				improved++
-			case sumDelta < -0.005:
-				regressed++
-			default:
-				unchanged++
-			}
-		}
-		changes = append(changes, map[string]any{
-			"key":            key,
-			"externalId":     newRow.ExternalID,
-			"userInput":      newRow.UserInput,
-			"beforeChannel":  oldRow.ActualChannel,
-			"afterChannel":   newRow.ActualChannel,
-			"beforeResultId": oldRow.ResultID,
-			"afterResultId":  newRow.ResultID,
-			"beforeScores":   allScoresMap(&oldRow),
-			"afterScores":    allScoresMap(&newRow),
-			"delta":          delta,
-			"reviewStatus":   newRow.ReviewStatus,
-		})
-	}
-	if len(changes) == 0 {
-		return nil, errcode.IllegalParam("两个批次没有可对齐的共同样本，无法直接对比")
-	}
-
-	metricDelta := make(map[string]float64)
-	for _, metric := range AllMetrics {
-		bVals := matchedBefore[metric]
-		aVals := matchedAfter[metric]
-		if len(bVals) > 0 && len(aVals) > 0 {
-			metricDelta[metric] = round4(meanFloat64(aVals) - meanFloat64(bVals))
-		}
-	}
-
-	return &CompareResponse{
-		BeforeRunID:    beforeRun.RunID,
-		BeforeRunName:  beforeRun.Name,
-		AfterRunID:     afterRun.RunID,
-		AfterRunName:   afterRun.Name,
-		MatchedCases:   len(changes),
-		ImprovedCases:  improved,
-		RegressedCases: regressed,
-		UnchangedCases: unchanged,
-		BeforeSummary:  parseJSONObject(beforeRun.SummaryJSON),
-		AfterSummary:   parseJSONObject(afterRun.SummaryJSON),
-		MetricDelta:    metricDelta,
-		Changes:        changes,
-	}, nil
 }
 
 func scoreOf(row *model.RagEvalResult, metric string) *float64 {
@@ -365,165 +211,6 @@ func scoreOf(row *model.RagEvalResult, metric string) *float64 {
 	default:
 		return nil
 	}
-}
-
-func allScoresMap(row *model.RagEvalResult) map[string]any {
-	out := make(map[string]any, len(AllMetrics))
-	for _, m := range AllMetrics {
-		if v := scoreOf(row, m); v != nil {
-			out[m] = *v
-		} else {
-			out[m] = nil
-		}
-	}
-	return out
-}
-
-func resultMatchKey(row *model.RagEvalResult) string {
-	if strings.TrimSpace(row.ExternalID) != "" {
-		return strings.TrimSpace(row.ExternalID)
-	}
-	if row.CaseID != nil && strings.TrimSpace(*row.CaseID) != "" {
-		return strings.TrimSpace(*row.CaseID)
-	}
-	if row.TraceID != nil && strings.TrimSpace(*row.TraceID) != "" {
-		return strings.TrimSpace(*row.TraceID)
-	}
-	return row.ResultID
-}
-
-func extractJudgeFingerprint(raw string) string {
-	m := parseJSONObject(raw)
-	for _, k := range []string{"fingerprint", "judgeFingerprint", "judge_fingerprint"} {
-		if v, ok := m[k]; ok && v != nil {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
-		}
-	}
-	return ""
-}
-
-func parseContextSnippets(rawJSON string, fallbackSources []*aiv1.SourceCitation) []ContextSnippet {
-	trimmed := strings.TrimSpace(rawJSON)
-	if trimmed != "" && trimmed != "[]" {
-		var rawItems []map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &rawItems); err == nil && len(rawItems) > 0 {
-			out := make([]ContextSnippet, 0, len(rawItems))
-			for _, m := range rawItems {
-				docID := firstString(m, "docId", "doc_id")
-				product := firstString(m, "product")
-				title := firstString(m, "title")
-				sourceURL := firstString(m, "sourceUrl", "source_url", "url")
-				text := firstString(m, "text", "snippet", "content")
-				score := firstFloat(m, "score")
-				out = append(out, ContextSnippet{
-					DocID:     docID,
-					Product:   product,
-					Title:     title,
-					SourceURL: sourceURL,
-					Text:      text,
-					Score:     score,
-				})
-			}
-			return out
-		}
-	}
-	if len(fallbackSources) > 0 {
-		out := make([]ContextSnippet, 0, len(fallbackSources))
-		for _, src := range fallbackSources {
-			out = append(out, ContextSnippet{
-				DocID:     src.GetDocId(),
-				Product:   src.GetProduct(),
-				Title:     src.GetTitle(),
-				SourceURL: src.GetUrl(),
-				Text:      src.GetSnippet(),
-				Score:     src.GetScore(),
-			})
-		}
-		return out
-	}
-	return []ContextSnippet{}
-}
-
-func firstString(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
-			if s, isStr := v.(string); isStr && s != "" {
-				return s
-			}
-		}
-	}
-	return ""
-}
-
-func firstFloat(m map[string]any, keys ...string) float64 {
-	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
-			switch n := v.(type) {
-			case float64:
-				return n
-			case int:
-				return float64(n)
-			}
-		}
-	}
-	return 0
-}
-
-func parseJSONObject(raw string) map[string]any {
-	if strings.TrimSpace(raw) == "" {
-		return map[string]any{}
-	}
-	var m map[string]any
-	if err := json.Unmarshal([]byte(raw), &m); err != nil || m == nil {
-		return map[string]any{}
-	}
-	return m
-}
-
-func parseJSONObjectList(raw string) []map[string]any {
-	if strings.TrimSpace(raw) == "" {
-		return []map[string]any{}
-	}
-	var list []map[string]any
-	if err := json.Unmarshal([]byte(raw), &list); err != nil || list == nil {
-		return []map[string]any{}
-	}
-	return list
-}
-
-func parseStringSlice(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return []string{}
-	}
-	var list []string
-	if err := json.Unmarshal([]byte(raw), &list); err != nil || list == nil {
-		return []string{}
-	}
-	return list
-}
-
-func stripAllWhitespace(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if !unicode.IsSpace(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-func meanFloat64(vals []float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	sum := 0.0
-	for _, v := range vals {
-		sum += v
-	}
-	return sum / float64(len(vals))
 }
 
 func percentileInt64(sorted []int64, ratio float64) any {

@@ -29,6 +29,7 @@ func (h *Handler) RegisterRoutes(r gin.IRouter, verifier port.AuthVerifier) {
 		g.Use(middleware.AdminAuth(verifier))
 	}
 
+	g.Use(requireAdmin)
 	g.GET("/health", h.health)
 	g.GET("/overview", h.overview)
 
@@ -58,17 +59,39 @@ func (h *Handler) RegisterRoutes(r gin.IRouter, verifier port.AuthVerifier) {
 	g.POST("/traces/:traceId/promote", h.promoteTrace)
 }
 
-func requireAdmin(c *gin.Context) (*port.AdminIdentity, bool) {
+func requireAdmin(c *gin.Context) {
 	admin := middleware.CurrentAdmin(c)
 	if admin == nil {
+		c.Abort()
 		response.Fail(c, errcode.Unauthorized("请先登录"))
-		return nil, false
+		return
 	}
 	if admin.Access != "admin" {
+		c.Abort()
 		response.Fail(c, errcode.Forbidden("仅管理员可使用 RAG 评测"))
-		return nil, false
 	}
-	return admin, true
+}
+
+func bind(c *gin.Context, dst any) bool {
+	if err := c.ShouldBindJSON(dst); err != nil {
+		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+		return false
+	}
+	return true
+}
+
+func respond(c *gin.Context, data any, err error) {
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, data)
+}
+
+func pagination(c *gin.Context) (int, int) {
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	return page, size
 }
 
 func parseOptionalBool(raw string) *bool {
@@ -84,90 +107,41 @@ func parseOptionalBool(raw string) *bool {
 }
 
 func (h *Handler) health(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.Health(c.Request.Context())
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) overview(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	trendLimit, _ := strconv.Atoi(c.DefaultQuery("trendLimit", "12"))
 	res, err := h.svc.Overview(c.Request.Context(), trendLimit)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) listDatasets(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.ListDatasets(c.Request.Context())
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) createDataset(c *gin.Context) {
-	admin, ok := requireAdmin(c)
-	if !ok {
-		return
-	}
 	var req evalsvc.DatasetCreateRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
-	res, err := h.svc.CreateDataset(c.Request.Context(), req.Name, req.Description, admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	res, err := h.svc.CreateDataset(c.Request.Context(), req.Name, req.Description, middleware.CurrentAdmin(c).UserID)
+	respond(c, res, err)
 }
 
 func (h *Handler) deleteDataset(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
-	if err := h.svc.DeleteDataset(c.Request.Context(), c.Param("datasetId")); err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, nil)
+	respond(c, nil, h.svc.DeleteDataset(c.Request.Context(), c.Param("datasetId")))
 }
 
 func (h *Handler) bootstrapDefault(c *gin.Context) {
-	admin, ok := requireAdmin(c)
-	if !ok {
-		return
-	}
-	res, err := h.svc.BootstrapDefaultDataset(c.Request.Context(), admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	res, err := h.svc.BootstrapDefaultDataset(c.Request.Context(), middleware.CurrentAdmin(c).UserID)
+	respond(c, res, err)
 }
 
 func (h *Handler) listCases(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	page, size := pagination(c)
 	res, err := h.svc.ListCases(
 		c.Request.Context(),
 		c.Param("datasetId"),
@@ -178,81 +152,42 @@ func (h *Handler) listCases(c *gin.Context) {
 		page,
 		size,
 	)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) createCase(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	var req evalsvc.CaseSaveRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
 	res, err := h.svc.CreateCase(c.Request.Context(), c.Param("datasetId"), req)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) updateCase(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	var req evalsvc.CaseSaveRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
 	res, err := h.svc.UpdateCase(c.Request.Context(), c.Param("caseId"), req)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) deleteCase(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
-	if err := h.svc.DeleteCase(c.Request.Context(), c.Param("caseId")); err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, nil)
+	respond(c, nil, h.svc.DeleteCase(c.Request.Context(), c.Param("caseId")))
 }
 
 func (h *Handler) importCases(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	var req evalsvc.ImportJSONLRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
 	res, err := h.svc.ImportJSONL(c.Request.Context(), c.Param("datasetId"), req.CasesJSONL, req.ReferencesJSONL)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) listRuns(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	page, size := pagination(c)
 	res, err := h.svc.ListRuns(
 		c.Request.Context(),
 		c.Query("runType"),
@@ -261,91 +196,44 @@ func (h *Handler) listRuns(c *gin.Context) {
 		page,
 		size,
 	)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) startRun(c *gin.Context) {
-	admin, ok := requireAdmin(c)
-	if !ok {
-		return
-	}
 	var req evalsvc.StartRunRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
-	res, err := h.svc.StartOfflineRun(c.Request.Context(), req, admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	res, err := h.svc.StartOfflineRun(c.Request.Context(), req, middleware.CurrentAdmin(c).UserID)
+	respond(c, res, err)
 }
 
 func (h *Handler) startOnlineSample(c *gin.Context) {
-	admin, ok := requireAdmin(c)
-	if !ok {
-		return
-	}
 	var req evalsvc.OnlineSampleRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
-	res, err := h.svc.StartOnlineSampleRun(c.Request.Context(), req, admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	res, err := h.svc.StartOnlineSampleRun(c.Request.Context(), req, middleware.CurrentAdmin(c).UserID)
+	respond(c, res, err)
 }
 
 func (h *Handler) compareRuns(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.CompareRuns(c.Request.Context(), c.Query("beforeRunId"), c.Query("afterRunId"))
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) getRun(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.GetRun(c.Request.Context(), c.Param("runId"))
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) cancelRun(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.CancelRun(c.Request.Context(), c.Param("runId"))
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) listResults(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	page, size := pagination(c)
 	res, err := h.svc.ListResults(
 		c.Request.Context(),
 		c.Param("runId"),
@@ -357,48 +245,25 @@ func (h *Handler) listResults(c *gin.Context) {
 		page,
 		size,
 	)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) getResult(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.GetResult(c.Request.Context(), c.Param("resultId"))
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) reviewResult(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	var req evalsvc.ReviewRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
 	res, err := h.svc.ReviewResult(c.Request.Context(), c.Param("resultId"), req.ReviewStatus, req.ReviewNote)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) listTraces(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	page, size := pagination(c)
 	res, err := h.svc.ListTraces(
 		c.Request.Context(),
 		c.Query("channel"),
@@ -411,26 +276,14 @@ func (h *Handler) listTraces(c *gin.Context) {
 		page,
 		size,
 	)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) promoteTrace(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	var req evalsvc.PromoteTraceRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
+	if !bind(c, &req) {
 		return
 	}
 	res, err := h.svc.PromoteTrace(c.Request.Context(), c.Param("traceId"), req)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }

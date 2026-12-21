@@ -27,15 +27,17 @@ func (h *Handler) RegisterRoutes(r gin.IRouter, verifier port.AuthVerifier) {
 	if verifier != nil {
 		g.Use(middleware.AdminAuth(verifier))
 	}
+	g.Use(func(c *gin.Context) {
+		if middleware.CurrentAdmin(c) == nil {
+			c.Abort()
+			response.Fail(c, errcode.Unauthorized("请先登录"))
+		}
+	})
 	g.GET("/tasks", h.listTasks)
 	g.GET("/tasks/:taskId", h.taskDetail)
 }
 
 func (h *Handler) listTasks(c *gin.Context) {
-	if middleware.CurrentAdmin(c) == nil {
-		response.Fail(c, errcode.Unauthorized("请先登录"))
-		return
-	}
 	pageNum, _ := strconv.Atoi(c.DefaultQuery("pageNum", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "20"))
 
@@ -48,10 +50,6 @@ func (h *Handler) listTasks(c *gin.Context) {
 }
 
 func (h *Handler) taskDetail(c *gin.Context) {
-	if middleware.CurrentAdmin(c) == nil {
-		response.Fail(c, errcode.Unauthorized("请先登录"))
-		return
-	}
 	res, err := h.svc.GetTaskDetail(c.Request.Context(), c.Param("taskId"))
 	if err != nil {
 		response.Fail(c, err)
