@@ -27,6 +27,7 @@ func (h *Handler) RegisterRoutes(r gin.IRouter, verifier port.AuthVerifier) {
 	if verifier != nil {
 		g.Use(middleware.AdminAuth(verifier))
 	}
+	g.Use(requireAdmin)
 	g.GET("/documents", h.listDocuments)
 	g.GET("/document", h.getDocument)
 	g.PUT("/document", h.saveDocument)
@@ -35,102 +36,69 @@ func (h *Handler) RegisterRoutes(r gin.IRouter, verifier port.AuthVerifier) {
 	g.POST("/document/refresh", h.startDocumentRefresh)
 }
 
-func requireAdmin(c *gin.Context) (*port.AdminIdentity, bool) {
+func requireAdmin(c *gin.Context) {
 	admin := middleware.CurrentAdmin(c)
-	if admin == nil {
+	switch {
+	case admin == nil:
+		c.Abort()
 		response.Fail(c, errcode.Unauthorized("请先登录"))
-		return nil, false
-	}
-	if admin.Access != "admin" {
+	case admin.Access != "admin":
+		c.Abort()
 		response.Fail(c, errcode.Forbidden("仅管理员可管理 RAG 知识库"))
-		return nil, false
+	default:
+		c.Next()
 	}
-	return admin, true
+}
+
+func respond(c *gin.Context, data any, err error) {
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, data)
 }
 
 func (h *Handler) listDocuments(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	limit, err := strconv.Atoi(c.DefaultQuery("limit", "100"))
 	if err != nil {
 		response.Fail(c, errcode.IllegalParam("分页参数无效"))
 		return
 	}
-	res, svcErr := h.svc.ListDocuments(c.Request.Context(), c.Query("marker"), limit, c.Query("keyword"))
-	if svcErr != nil {
-		response.Fail(c, svcErr)
-		return
-	}
-	response.OK(c, res)
+	res, err := h.svc.ListDocuments(c.Request.Context(), c.Query("marker"), limit, c.Query("keyword"))
+	respond(c, res, err)
 }
 
 func (h *Handler) getDocument(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.GetDocument(c.Request.Context(), c.Query("key"))
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) saveDocument(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	var req knowledgesvc.SaveDocumentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
 		return
 	}
 	res, err := h.svc.SaveDocument(c.Request.Context(), req)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) refreshStatus(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.GetRefreshStatus(c.Request.Context())
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) startRefresh(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	res, err := h.svc.TriggerFullRefresh(c.Request.Context())
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }
 
 func (h *Handler) startDocumentRefresh(c *gin.Context) {
-	if _, ok := requireAdmin(c); !ok {
-		return
-	}
 	var req knowledgesvc.RefreshDocumentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Fail(c, errcode.IllegalParam("请求体格式不正确"))
 		return
 	}
 	res, err := h.svc.TriggerDocumentRefresh(c.Request.Context(), req.Key)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, res)
+	respond(c, res, err)
 }

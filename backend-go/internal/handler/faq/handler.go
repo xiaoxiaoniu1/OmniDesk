@@ -25,22 +25,22 @@ func NewHandler(svc *faqsvc.Service) *Handler {
 
 // RegisterRoutes 注册 /api/admin/faq/** 全部路由；传入 verifier 非空时挂载 middleware.AdminAuth。
 func (h *Handler) RegisterRoutes(r gin.IRouter, verifier port.AuthVerifier) {
-	var group gin.IRouter = r
+	group := r.Group("/api/admin/faq")
 	if verifier != nil {
-		group = r.Group("", middleware.AdminAuth(verifier))
+		group.Use(middleware.AdminAuth(verifier))
 	}
-	group.GET("/api/admin/faq/items", h.ListItems)
-	group.GET("/api/admin/faq/products", h.ListProducts)
-	group.GET("/api/admin/faq/items/:faqId", h.GetItem)
-	group.POST("/api/admin/faq/items", h.CreateItem)
-	group.PUT("/api/admin/faq/items/:faqId", h.UpdateItem)
-	group.POST("/api/admin/faq/items/:faqId/status", h.UpdateStatus)
-	group.POST("/api/admin/faq/items/batch-review", h.BatchReview)
-	group.POST("/api/admin/faq/import/preview", h.ImportPreview)
-	group.POST("/api/admin/faq/import", h.ImportCSV)
-	group.POST("/api/admin/faq/index/rebuild", h.RebuildIndex)
-	group.GET("/api/admin/faq/query-logs", h.QueryLogs)
-	group.GET("/api/admin/faq/feedback", h.Feedback)
+	group.GET("/items", h.ListItems)
+	group.GET("/products", h.ListProducts)
+	group.GET("/items/:faqId", h.GetItem)
+	group.POST("/items", h.CreateItem)
+	group.PUT("/items/:faqId", h.UpdateItem)
+	group.POST("/items/:faqId/status", h.UpdateStatus)
+	group.POST("/items/batch-review", h.BatchReview)
+	group.POST("/import/preview", h.ImportPreview)
+	group.POST("/import", h.ImportCSV)
+	group.POST("/index/rebuild", h.RebuildIndex)
+	group.GET("/query-logs", h.QueryLogs)
+	group.GET("/feedback", h.Feedback)
 }
 
 func (h *Handler) ListItems(c *gin.Context) {
@@ -59,11 +59,7 @@ func (h *Handler) ListItems(c *gin.Context) {
 		Size:               parseIntDefault(c.Query("size"), 20),
 	}
 	data, err := h.svc.AdminPage(c.Request.Context(), q)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) ListProducts(c *gin.Context) {
@@ -71,11 +67,7 @@ func (h *Handler) ListProducts(c *gin.Context) {
 		return
 	}
 	data, err := h.svc.ListProducts(c.Request.Context())
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) GetItem(c *gin.Context) {
@@ -83,49 +75,29 @@ func (h *Handler) GetItem(c *gin.Context) {
 		return
 	}
 	data, err := h.svc.AdminGet(c.Request.Context(), c.Param("faqId"))
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) CreateItem(c *gin.Context) {
-	admin, ok := requireAdminLogin(c)
-	if !ok {
-		return
-	}
-	var req faqsvc.AdminFAQSaveRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
-		return
-	}
-	req.FAQID = ""
-	data, err := h.svc.AdminSave(c.Request.Context(), req, admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	h.saveItem(c, "")
 }
 
 func (h *Handler) UpdateItem(c *gin.Context) {
+	h.saveItem(c, c.Param("faqId"))
+}
+
+func (h *Handler) saveItem(c *gin.Context, id string) {
 	admin, ok := requireAdminLogin(c)
 	if !ok {
 		return
 	}
 	var req faqsvc.AdminFAQSaveRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bindJSON(c, &req) {
 		return
 	}
-	req.FAQID = c.Param("faqId")
+	req.FAQID = id
 	data, err := h.svc.AdminSave(c.Request.Context(), req, admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) UpdateStatus(c *gin.Context) {
@@ -134,16 +106,11 @@ func (h *Handler) UpdateStatus(c *gin.Context) {
 		return
 	}
 	var req faqsvc.AdminFAQStatusRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bindJSON(c, &req) {
 		return
 	}
 	data, err := h.svc.AdminChangeStatus(c.Request.Context(), c.Param("faqId"), req.Status, admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) BatchReview(c *gin.Context) {
@@ -152,16 +119,11 @@ func (h *Handler) BatchReview(c *gin.Context) {
 		return
 	}
 	var req faqsvc.AdminBatchReviewRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bindJSON(c, &req) {
 		return
 	}
 	count, err := h.svc.AdminBatchReview(c.Request.Context(), req.FAQIDs, req.Status, admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, count)
+	respond(c, count, err)
 }
 
 func (h *Handler) ImportPreview(c *gin.Context) {
@@ -174,11 +136,7 @@ func (h *Handler) ImportPreview(c *gin.Context) {
 		return
 	}
 	data, err := h.svc.AdminImportPreview(c.Request.Context(), raw)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) ImportCSV(c *gin.Context) {
@@ -192,11 +150,7 @@ func (h *Handler) ImportCSV(c *gin.Context) {
 		return
 	}
 	data, err := h.svc.AdminImportCSV(c.Request.Context(), raw, admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) RebuildIndex(c *gin.Context) {
@@ -204,11 +158,7 @@ func (h *Handler) RebuildIndex(c *gin.Context) {
 		return
 	}
 	data, err := h.svc.AdminRebuildIndex(c.Request.Context())
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) QueryLogs(c *gin.Context) {
@@ -226,11 +176,7 @@ func (h *Handler) QueryLogs(c *gin.Context) {
 		Size:        parseIntDefault(c.Query("size"), 20),
 	}
 	data, err := h.svc.AdminQueryLogs(c.Request.Context(), q)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, data)
+	respond(c, data, err)
 }
 
 func (h *Handler) Feedback(c *gin.Context) {
@@ -248,11 +194,23 @@ func (h *Handler) Feedback(c *gin.Context) {
 		Size:       parseIntDefault(c.Query("size"), 20),
 	}
 	data, err := h.svc.AdminFeedbackPage(c.Request.Context(), q)
+	respond(c, data, err)
+}
+
+func respond(c *gin.Context, data any, err error) {
 	if err != nil {
 		response.Fail(c, err)
 		return
 	}
 	response.OK(c, data)
+}
+
+func bindJSON(c *gin.Context, req any) bool {
+	if err := c.ShouldBindJSON(req); err != nil {
+		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+		return false
+	}
+	return true
 }
 
 func requireAdminLogin(c *gin.Context) (*port.AdminIdentity, bool) {
@@ -269,12 +227,16 @@ func readMultipartFile(c *gin.Context, field string) ([]byte, error) {
 	if err != nil || fh == nil {
 		return nil, errcode.IllegalParam("请上传 CSV 文件")
 	}
+	const maxCSVBytes = 16 << 20
+	if fh.Size > maxCSVBytes {
+		return nil, errcode.IllegalParam("CSV 文件不能超过 16 MiB")
+	}
 	f, err := fh.Open()
 	if err != nil {
 		return nil, errcode.IllegalParam("CSV 读取失败")
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 16<<20))
+	raw, err := io.ReadAll(f)
 	if err != nil || len(raw) == 0 {
 		return nil, errcode.IllegalParam("请上传 CSV 文件")
 	}

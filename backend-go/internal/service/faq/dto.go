@@ -1,6 +1,10 @@
 package faq
 
-import "time"
+import (
+	"time"
+
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/model"
+)
 
 // AdminFAQQuery 对应 GET /api/admin/faq/items 分页筛选入参。
 type AdminFAQQuery struct {
@@ -167,4 +171,42 @@ type FeedbackPageResponse struct {
 	Page  int                `json:"page"`
 	Size  int                `json:"size"`
 	Items []FeedbackResponse `json:"items"`
+}
+
+func toItemResponse(row model.FAQItem, variants []model.FAQVariant) ItemResponse {
+	vList := make([]VariantResponse, 0, len(variants))
+	for _, v := range variants {
+		vList = append(vList, VariantResponse{
+			VariantID:    v.VariantID,
+			Question:     v.Question,
+			QuestionNorm: v.QuestionNorm,
+			VariantType:  v.VariantType,
+			Weight:       v.Weight,
+			Status:       v.Status,
+		})
+	}
+	return ItemResponse{
+		FAQID:           row.FAQID,
+		Source:          row.Source,
+		SourceFAQID:     row.SourceFAQID,
+		Product:         row.Product,
+		Module:          row.Module,
+		Question:        row.Question,
+		QuestionNorm:    row.QuestionNorm,
+		AnswerShort:     row.AnswerShort,
+		AnswerDetail:    row.AnswerDetail,
+		Keywords:        row.Keywords,
+		SourceURL:       row.SourceURL,
+		SourceArticle:   row.SourceArticle,
+		SourceArticleID: row.SourceArticleID,
+		SourceUpdatedAt: row.SourceUpdatedAt,
+		SourceVersion:   row.SourceVersion,
+		QualityFlags:    row.QualityFlags,
+		Priority:        row.Priority,
+		Status:          row.Status,
+		NeedReview:      row.NeedReview,
+		CreatedAt:       row.CreatedAt,
+		UpdatedAt:       row.UpdatedAt,
+		Variants:        vList,
+	}
 }

@@ -1,6 +1,8 @@
 package prompt
 
 import (
+	"cmp"
+	"context"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -118,45 +120,25 @@ func (h *Handler) Create(c *gin.Context) {
 	response.OK(c, toVersionResponse(*item))
 }
 
-// Activate 处理 POST /api/admin/system/prompts/:id/activate。
 func (h *Handler) Activate(c *gin.Context) {
-	admin, ok := requireAdmin(c)
-	if !ok {
-		return
-	}
-	item, err := h.svc.Activate(c.Request.Context(), c.Param("id"), admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, toVersionResponse(*item))
+	h.changeVersion(c, h.svc.Activate)
 }
 
-// Disable 处理 POST /api/admin/system/prompts/:id/disable。
 func (h *Handler) Disable(c *gin.Context) {
-	admin, ok := requireAdmin(c)
-	if !ok {
-		return
-	}
-	item, err := h.svc.Disable(c.Request.Context(), c.Param("id"), admin.UserID)
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OK(c, toVersionResponse(*item))
+	h.changeVersion(c, h.svc.Disable)
 }
 
-// ResetToDefault 处理 POST /api/admin/system/prompts/:type/reset-default。
 func (h *Handler) ResetToDefault(c *gin.Context) {
+	h.changeVersion(c, h.svc.ResetToDefault)
+}
+
+func (h *Handler) changeVersion(c *gin.Context, change func(context.Context, string, string) (*promptsvc.PromptVersionItem, error)) {
 	admin, ok := requireAdmin(c)
 	if !ok {
 		return
 	}
-	promptType := c.Param("id")
-	if promptType == "" {
-		promptType = c.Param("type")
-	}
-	item, err := h.svc.ResetToDefault(c.Request.Context(), promptType, admin.UserID)
+	// 同层通配参数在 Gin 中统一命名为 id，恢复默认时该值是提示词类型。
+	item, err := change(c.Request.Context(), cmp.Or(c.Param("id"), c.Param("type")), admin.UserID)
 	if err != nil {
 		response.Fail(c, err)
 		return

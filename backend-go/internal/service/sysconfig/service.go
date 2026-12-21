@@ -13,6 +13,7 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/pkg/logger"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -54,12 +55,12 @@ type DialogConfig struct {
 	HumanDefaultHours    int
 }
 
-// Service 管理欢迎语配置与对话生命周期配置，并实现 port.SysConfigReader。
+// Service 按配置键合并并发读取。动态配置在不同实例间没有失效广播，只共享在途查询。
 type Service struct {
-	db *gorm.DB
+	db    *gorm.DB
+	reads singleflight.Group
 }
 
-// NewService 创建系统配置服务。
 func NewService(db *gorm.DB) *Service {
 	return &Service{db: db}
 }
@@ -67,7 +68,7 @@ func NewService(db *gorm.DB) *Service {
 // GetWelcomeMessage 返回当前对客户生效的欢迎语（未配置或空时回退系统默认），实现 port.SysConfigReader。
 func (s *Service) GetWelcomeMessage(ctx context.Context) string {
 	cfg, err := s.GetWelcome(ctx)
-	if err != nil || cfg == nil {
+	if err != nil {
 		return DefaultWelcomeMessage
 	}
 	return cfg.EffectiveWelcomeMessage
@@ -76,7 +77,7 @@ func (s *Service) GetWelcomeMessage(ctx context.Context) string {
 // GetDialogTTLHours 返回当前生效的智能助手与人工会话生命周期小时数，实现 port.SysConfigReader。
 func (s *Service) GetDialogTTLHours(ctx context.Context) (agentHours int, humanHours int) {
 	cfg, err := s.GetDialog(ctx)
-	if err != nil || cfg == nil {
+	if err != nil {
 		return AgentDefaultHours, HumanDefaultHours
 	}
 	return cfg.AgentEffectiveHours, cfg.HumanEffectiveHours
@@ -84,67 +85,35 @@ func (s *Service) GetDialogTTLHours(ctx context.Context) (agentHours int, humanH
 
 // GetWelcome 查询后台欢迎语配置详情。
 func (s *Service) GetWelcome(ctx context.Context) (*WelcomeConfig, error) {
-	var row model.IMWelcomeConfig
-	err := s.db.WithContext(ctx).
-		Where("config_key = ?", welcomeConfigKey).
-		First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return toWelcomeConfig(nil), nil
-	}
+	row, err := readConfig[model.IMWelcomeConfig](ctx, s, welcomeConfigKey)
 	if err != nil {
 		return nil, errcode.Internal("读取欢迎语配置失败")
 	}
-	return toWelcomeConfig(&row), nil
+	return toWelcomeConfig(row), nil
 }
 
-// SaveWelcome 保存或清空（恢复默认）欢迎语配置。
 func (s *Service) SaveWelcome(ctx context.Context, rawMessage *string, operatorID string) (*WelcomeConfig, error) {
-	normalized, err := normalizeWelcomeForSave(rawMessage)
-	if err != nil {
-		return nil, err
+	var message *string
+	if rawMessage != nil {
+		message = nonBlank(*rawMessage)
+	}
+	if message != nil && utf8.RuneCountInString(*message) > MaxWelcomeLength {
+		return nil, errcode.IllegalParam(fmt.Sprintf("欢迎语不能超过 %d 个字符", MaxWelcomeLength))
 	}
 	now := time.Now()
-	op := strings.TrimSpace(operatorID)
-	var opPtr *string
-	if op != "" {
-		opPtr = &op
-	}
-
 	row := model.IMWelcomeConfig{
-		ConfigKey:      welcomeConfigKey,
-		WelcomeMessage: normalized,
-		UpdatedBy:      opPtr,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ConfigKey: welcomeConfigKey, WelcomeMessage: message, UpdatedBy: nonBlank(operatorID),
+		CreatedAt: now, UpdatedAt: now,
 	}
-	err = s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "config_key"}},
-		DoUpdates: clause.Assignments(map[string]any{
-			"welcome_message": normalized,
-			"updated_by":      opPtr,
-			"updated_at":      now,
-		}),
-	}).Create(&row).Error
-	if err != nil {
+	if err := s.save(ctx, row.ConfigKey, &row, "welcome_message"); err != nil {
 		return nil, errcode.Internal("保存欢迎语配置失败")
 	}
-
-	logger.L().Info("欢迎语配置已保存",
-		zap.Bool("usingDefault", normalized == nil),
-		zap.String("operatorId", op),
-	)
-	return toWelcomeConfig(&row), nil
+	logger.L().Info("欢迎语配置已保存", zap.Bool("usingDefault", message == nil), zap.String("operatorId", strings.TrimSpace(operatorID)))
+	return toWelcomeConfig(row), nil
 }
 
-// GetDialog 查询对话小会话生命周期配置。
 func (s *Service) GetDialog(ctx context.Context) (*DialogConfig, error) {
-	var row model.IMDialogConfig
-	err := s.db.WithContext(ctx).
-		Where("config_key = ?", dialogConfigKey).
-		First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return toDialogConfig(nil, nil), nil
-	}
+	row, err := readConfig[model.IMDialogConfig](ctx, s, dialogConfigKey)
 	if err != nil {
 		return nil, errcode.Internal("读取对话配置失败")
 	}
@@ -160,96 +129,85 @@ func (s *Service) SaveDialog(ctx context.Context, agentHours, humanHours *int, o
 		return nil, err
 	}
 	now := time.Now()
-	op := strings.TrimSpace(operatorID)
-	var opPtr *string
-	if op != "" {
-		opPtr = &op
-	}
-
 	row := model.IMDialogConfig{
-		ConfigKey:            dialogConfigKey,
-		AgentSessionTTLHours: agentHours,
-		HumanSessionTTLHours: humanHours,
-		UpdatedBy:            opPtr,
-		CreatedAt:            now,
-		UpdatedAt:            now,
+		ConfigKey: dialogConfigKey, AgentSessionTTLHours: agentHours, HumanSessionTTLHours: humanHours,
+		UpdatedBy: nonBlank(operatorID), CreatedAt: now, UpdatedAt: now,
 	}
-	err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "config_key"}},
-		DoUpdates: clause.Assignments(map[string]any{
-			"agent_session_ttl_hours": agentHours,
-			"human_session_ttl_hours": humanHours,
-			"updated_by":              opPtr,
-			"updated_at":              now,
-		}),
-	}).Create(&row).Error
-	if err != nil {
+	if err := s.save(ctx, row.ConfigKey, &row, "agent_session_ttl_hours", "human_session_ttl_hours"); err != nil {
 		return nil, errcode.Internal("保存对话配置失败")
 	}
-
-	logger.L().Info("对话配置已保存",
-		zap.Any("agentHours", agentHours),
-		zap.Any("humanHours", humanHours),
-		zap.String("operatorId", op),
-	)
+	logger.L().Info("对话配置已保存", zap.Any("agentHours", agentHours), zap.Any("humanHours", humanHours), zap.String("operatorId", strings.TrimSpace(operatorID)))
 	return toDialogConfig(agentHours, humanHours), nil
 }
 
-func normalizeWelcomeForSave(raw *string) (*string, error) {
-	if raw == nil {
-		return nil, nil
+func readConfig[T model.IMWelcomeConfig | model.IMDialogConfig](ctx context.Context, s *Service, key string) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
 	}
-	trimmed := strings.TrimSpace(*raw)
-	if trimmed == "" {
-		return nil, nil
-	}
-	if utf8.RuneCountInString(trimmed) > MaxWelcomeLength {
-		return nil, errcode.IllegalParam(fmt.Sprintf("欢迎语不能超过 %d 个字符", MaxWelcomeLength))
-	}
-	return &trimmed, nil
-}
-
-func effectiveWelcome(stored *string) string {
-	if stored == nil {
-		return DefaultWelcomeMessage
-	}
-	trimmed := strings.TrimSpace(*stored)
-	if trimmed == "" {
-		return DefaultWelcomeMessage
-	}
-	return trimmed
-}
-
-func toWelcomeConfig(row *model.IMWelcomeConfig) *WelcomeConfig {
-	if row == nil {
-		return &WelcomeConfig{
-			WelcomeMessage:          nil,
-			EffectiveWelcomeMessage: DefaultWelcomeMessage,
-			DefaultWelcomeMessage:   DefaultWelcomeMessage,
-			UsingDefault:            true,
-			UpdatedBy:               nil,
-			UpdatedAt:               nil,
+	wait := s.reads.DoChan(key, func() (any, error) {
+		// 独立限制共享查询的时间，取消一个 IM 请求不影响其余等待者。
+		query, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		var row T
+		err := s.db.WithContext(query).Where("config_key = ?", key).Take(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return zero, nil
 		}
+		return row, err
+	})
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case result := <-wait:
+		return result.Val.(T), result.Err
 	}
-	var stored *string
+}
+
+func (s *Service) save(ctx context.Context, key string, row any, columns ...string) error {
+	err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "config_key"}},
+		DoUpdates: clause.AssignmentColumns(append(columns, "updated_by", "updated_at")),
+	}).Create(row).Error
+	if err == nil {
+		// 提交后开始的请求不能加入提交前的查询。
+		s.reads.Forget(key)
+	}
+	return err
+}
+
+func nonBlank(raw string) *string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return nil
+	}
+	return &text
+}
+
+func copyValue[T any](v *T) *T {
+	if v == nil {
+		return nil
+	}
+	value := *v
+	return &value
+}
+
+func toWelcomeConfig(row model.IMWelcomeConfig) *WelcomeConfig {
+	cfg := &WelcomeConfig{
+		DefaultWelcomeMessage: DefaultWelcomeMessage, EffectiveWelcomeMessage: DefaultWelcomeMessage,
+		UsingDefault: true, UpdatedBy: copyValue(row.UpdatedBy),
+	}
 	if row.WelcomeMessage != nil {
-		if trimmed := strings.TrimSpace(*row.WelcomeMessage); trimmed != "" {
-			stored = &trimmed
+		if message := nonBlank(*row.WelcomeMessage); message != nil {
+			cfg.WelcomeMessage = message
+			cfg.EffectiveWelcomeMessage = *message
+			cfg.UsingDefault = false
 		}
 	}
-	updatedAt := row.UpdatedAt
-	var updatedAtPtr *time.Time
-	if !updatedAt.IsZero() {
-		updatedAtPtr = &updatedAt
+	if !row.UpdatedAt.IsZero() {
+		cfg.UpdatedAt = &row.UpdatedAt
 	}
-	return &WelcomeConfig{
-		WelcomeMessage:          stored,
-		EffectiveWelcomeMessage: effectiveWelcome(stored),
-		DefaultWelcomeMessage:   DefaultWelcomeMessage,
-		UsingDefault:            stored == nil,
-		UpdatedBy:               row.UpdatedBy,
-		UpdatedAt:               updatedAtPtr,
-	}
+	return cfg
 }
 
 func validateSavableHours(hours *int, label string) error {
@@ -271,8 +229,8 @@ func effectiveHours(stored *int, fallback int) int {
 
 func toDialogConfig(agentStored, humanStored *int) *DialogConfig {
 	return &DialogConfig{
-		AgentSessionTTLHours: agentStored,
-		HumanSessionTTLHours: humanStored,
+		AgentSessionTTLHours: copyValue(agentStored),
+		HumanSessionTTLHours: copyValue(humanStored),
 		AgentEffectiveHours:  effectiveHours(agentStored, AgentDefaultHours),
 		HumanEffectiveHours:  effectiveHours(humanStored, HumanDefaultHours),
 		AgentDefaultHours:    AgentDefaultHours,

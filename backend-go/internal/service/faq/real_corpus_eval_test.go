@@ -17,6 +17,7 @@ import (
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/config"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/faqengine"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/model"
+	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/port"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/service/faq"
 	"github.com/xiaoxiaoniu1/OmniDesk/backend-go/internal/testutil"
 )
@@ -304,6 +305,9 @@ func TestRealFeishuCorpusEvalAndBench(t *testing.T) {
 				}
 			}
 		}
+		if answered < 80 || correct < 79 || top3Hit != len(heldOutQueries) || ragIntercepted != 0 {
+			t.Errorf("regression at %.1f: answered=%d correct=%d top3=%d intercepted=%d", hs, answered, correct, top3Hit, ragIntercepted)
+		}
 		prec := 0.0
 		if answered > 0 {
 			prec = float64(correct) * 100 / float64(answered)
@@ -357,20 +361,60 @@ func TestRealFeishuCorpusEvalAndBench(t *testing.T) {
 	t.Logf("[Bleve 16-Goroutine Concurrent Uncached Throughput] total_queries=%d elapsed=%v QPS=%.0f req/s",
 		ops.Load(), concElapsed, uncachedQPS)
 
-	// 压测 2：通过完整 faq.Service（含 L1 Expirable LRU + Singleflight + atomic.Pointer 快照）端到端检索延迟与并发 QPS
-	cfg, _ := config.Load("")
-	cfg.FAQ.SemanticEnabled = false
-	cfg.FAQ.QueryLogEnabled = false
-	svc := faq.NewService(env.DB, env.RDB, cfg.FAQ, "")
+	// 压测 2：通过完整 faq.Service（含 L1 LRU + Singleflight + atomic.Pointer 快照）端到端检索延迟与并发 QPS
+	// go test 的工作目录在当前包，显式固定与上面 3.5 档相同的门控，避免未加载 YAML 时 FAQ 被关闭。
+	cfg := config.FAQConfig{
+		Enabled: true, TopK: 10, MinExactLength: 6, HighScore: 3.5, LowScore: 2.5,
+		HighMargin: 1.10, MinCoverage: 0.45, MinCharSim: 0.30, RagBridgeLimit: 3,
+		HitCacheEnabled: true, NegativeCacheEnabled: true,
+	}
+	svc := faq.NewService(env.DB, env.RDB, cfg, "")
 	defer svc.Close()
 	if err := svc.RefreshIndexIfChanged(context.Background(), true); err != nil {
 		t.Fatalf("service refresh index: %v", err)
 	}
 
-	// 预热 L1 缓存
+	// 走完整服务，单独校验直答、实际交给 RAG 的候选以及热缓存命中。
 	ctx := context.Background()
-	for _, q := range heldOutQueries[:50] {
-		_, _ = svc.MatchQuestion(ctx, "conv_bench", "cust_bench", q.Question, "")
+	match := func(question string) *port.FAQMatchDecision {
+		t.Helper()
+		d, err := svc.MatchQuestion(ctx, "conv_bench", "cust_bench", question, "")
+		if err != nil || d == nil {
+			t.Fatalf("MatchQuestion: decision=%v err=%v", d, err)
+		}
+		return d
+	}
+	answered, correct, bridged, intercepted := 0, 0, 0, 0
+	for _, q := range heldOutQueries {
+		d := match(q.Question)
+		if d.DirectHit {
+			answered++
+			if d.MatchedFAQ.FAQID == q.FAQID {
+				correct++
+			}
+			if cached := match(q.Question); cached.MatchType != "CACHE" || cached.MatchedFAQ == nil || cached.MatchedFAQ.FAQID != d.MatchedFAQ.FAQID {
+				t.Fatal("inconsistent L1 result")
+			}
+			continue
+		}
+		if len(d.BridgeCandidates) > 3 {
+			t.Fatal("bridge limit exceeded")
+		}
+		for _, candidate := range d.BridgeCandidates {
+			if candidate.GetFaqId() == q.FAQID {
+				bridged++
+				break
+			}
+		}
+	}
+	for _, question := range ragQuestions {
+		if match(question).DirectHit {
+			intercepted++
+		}
+	}
+	t.Logf("[FAQ Service] answered=%d correct=%d bridged=%d RAG intercept=%d/%d", answered, correct, bridged, intercepted, len(ragQuestions))
+	if len(heldOutQueries) != 85 || answered < 80 || correct < 79 || answered+bridged != len(heldOutQueries) || len(ragQuestions) != 30 || intercepted != 0 {
+		t.Fatal("Feishu service regression")
 	}
 
 	var cachedLatencies []time.Duration

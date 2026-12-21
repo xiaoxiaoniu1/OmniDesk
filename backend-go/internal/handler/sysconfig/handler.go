@@ -63,13 +63,7 @@ func (h *Handler) RegisterRoutes(r gin.IRouter, verifier port.AuthVerifier) {
 
 // GetWelcome 处理 GET /api/admin/config/welcome。
 func (h *Handler) GetWelcome(c *gin.Context) {
-	admin := middleware.CurrentAdmin(c)
-	if admin == nil {
-		response.Fail(c, errcode.Unauthorized("请先登录"))
-		return
-	}
-	if admin.Access != "admin" {
-		response.Fail(c, errcode.Forbidden("仅管理员可管理欢迎语"))
+	if requireIdentity(c, true) == nil {
 		return
 	}
 	cfg, err := h.svc.GetWelcome(c.Request.Context())
@@ -82,18 +76,12 @@ func (h *Handler) GetWelcome(c *gin.Context) {
 
 // SaveWelcome 处理 PUT /api/admin/config/welcome。
 func (h *Handler) SaveWelcome(c *gin.Context) {
-	admin := middleware.CurrentAdmin(c)
+	admin := requireIdentity(c, true)
 	if admin == nil {
-		response.Fail(c, errcode.Unauthorized("请先登录"))
-		return
-	}
-	if admin.Access != "admin" {
-		response.Fail(c, errcode.Forbidden("仅管理员可管理欢迎语"))
 		return
 	}
 	var req welcomeSaveRequest
-	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bindOptionalJSON(c, &req) {
 		return
 	}
 	cfg, err := h.svc.SaveWelcome(c.Request.Context(), req.WelcomeMessage, admin.UserID)
@@ -106,8 +94,7 @@ func (h *Handler) SaveWelcome(c *gin.Context) {
 
 // GetDialog 处理 GET /api/admin/config/dialog。
 func (h *Handler) GetDialog(c *gin.Context) {
-	if middleware.CurrentAdmin(c) == nil {
-		response.Fail(c, errcode.Unauthorized("请先登录"))
+	if requireIdentity(c, false) == nil {
 		return
 	}
 	cfg, err := h.svc.GetDialog(c.Request.Context())
@@ -120,14 +107,12 @@ func (h *Handler) GetDialog(c *gin.Context) {
 
 // SaveDialog 处理 PUT /api/admin/config/dialog。
 func (h *Handler) SaveDialog(c *gin.Context) {
-	admin := middleware.CurrentAdmin(c)
+	admin := requireIdentity(c, false)
 	if admin == nil {
-		response.Fail(c, errcode.Unauthorized("请先登录"))
 		return
 	}
 	var req dialogSaveRequest
-	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
-		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+	if !bindOptionalJSON(c, &req) {
 		return
 	}
 	cfg, err := h.svc.SaveDialog(c.Request.Context(), req.AgentSessionTTLHours, req.HumanSessionTTLHours, admin.UserID)
@@ -136,6 +121,29 @@ func (h *Handler) SaveDialog(c *gin.Context) {
 		return
 	}
 	response.OK(c, toDialogResponse(cfg))
+}
+
+// 欢迎语只允许管理员维护，对话时长沿用后台登录权限。
+func requireIdentity(c *gin.Context, adminOnly bool) *port.AdminIdentity {
+	admin := middleware.CurrentAdmin(c)
+	if admin == nil {
+		response.Fail(c, errcode.Unauthorized("请先登录"))
+		return nil
+	}
+	if adminOnly && admin.Access != "admin" {
+		response.Fail(c, errcode.Forbidden("仅管理员可管理欢迎语"))
+		return nil
+	}
+	return admin
+}
+
+// 空 PUT 恢复默认值，格式错误不能被解释为重置。
+func bindOptionalJSON(c *gin.Context, req any) bool {
+	if err := c.ShouldBindJSON(req); err != nil && !errors.Is(err, io.EOF) {
+		response.Fail(c, errcode.IllegalParam("请求参数格式不正确"))
+		return false
+	}
+	return true
 }
 
 func toWelcomeResponse(cfg *sysconfigsvc.WelcomeConfig) welcomeConfigResponse {
